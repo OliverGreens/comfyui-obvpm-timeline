@@ -1,8 +1,61 @@
 # Third-party notices
 
 This pack's own code is licensed under **GPL-3.0** (see `LICENSE`).
-No third-party code is vendored; the acknowledgments below credit
-projects whose published findings and designs informed this pack.
+Some third-party code **is** vendored now -- the Ultimate SD Upscale tile
+engine (GPL-3.0) and a small Apache-2.0 wrapper around NVIDIA's RTX Video
+Super Resolution engine -- and the sections below say exactly what, whose
+it is, and what was changed. The rest credits projects whose published
+findings and designs informed this pack without any code being copied.
+
+## Ultimate SD Upscale engine (GPL-3.0) -- VENDORED
+
+`obvpm_usdu/` is a vendored copy of
+[ComfyUI_UltimateSDUpscaleGuider_H3](https://github.com/lisitskyaa/ComfyUI_UltimateSDUpscaleGuider_H3)
+by lisitskyaa (GPL-3.0), itself a fork of
+[ComfyUI_UltimateSDUpscaleGuider](https://github.com/Blakeem/ComfyUI_UltimateSDUpscaleGuider)
+by Blakeem (GPL-3.0), itself a fork of
+[ssitu/ComfyUI_UltimateSDUpscale](https://github.com/ssitu/ComfyUI_UltimateSDUpscale),
+which vendors and patches
+[Coyote-A/ultimate-upscale-for-automatic1111](https://github.com/Coyote-A/ultimate-upscale-for-automatic1111)
+(GPL-3.0; its `scripts/ultimate-upscale.py` is included under
+`obvpm_usdu/repositories/ultimate_sd_upscale/`, with its own `LICENSE`).
+
+**What was changed** (and nothing else): the A1111-style absolute imports
+were rewritten to package-relative ones so the engine loads as a normal
+subpackage; the unused `torchvision` import was dropped; the gradio UI
+helpers of the vendored Automatic1111 script are stubbed out (they are
+never called); and a vendoring banner was added to every file. The tile
+loop, the compositing, the overlap modes, the H3 start-latent tile-V2V
+path and the node classes themselves are unchanged. The node classes are
+**not registered** in this pack's node list -- the timeline's H3 USDU
+Joint Refine drives them, and registering them would shadow the standalone
+pack.
+
+The vendored GPL-3.0 code is compatible with this pack's own GPL-3.0
+license; the combined work remains GPL-3.0.
+
+## NVIDIA RTX Video Super Resolution (Apache-2.0 wrapper) -- VENDORED
+
+`rtx_vsr.py` adapts the `execute()` path of
+[Comfy-Org/Nvidia_RTX_Nodes_ComfyUI](https://github.com/Comfy-Org/Nvidia_RTX_Nodes_ComfyUI)
+(Apache License 2.0; the full text is in
+`licenses/NVIDIA_RTX_Nodes_ComfyUI.LICENSE`).
+
+**What was changed**: the ComfyUI node schema, the `resize_type` dynamic
+combo and the target-dimensions mode are not copied; the engine call,
+the quality mapping, the 8-pixel size rounding and the 16-megapixel batch
+budget are kept; the output is kept on the CPU rather than the input
+device; and every missing-engine or engine-start failure now prints an
+actionable message to the terminal before raising. The file carries its
+own attribution header. Apache-2.0 is compatible with this pack's
+GPL-3.0 license.
+
+**Runtime dependency, not vendored:** the engine itself is NVIDIA's
+closed-source `nvidia-vfx` Python package (module `nvvfx`), which ships
+the binary VSR runtime and cannot be redistributed here. Install it with
+`pip install nvidia-vfx`; it needs an NVIDIA RTX GPU and a current driver.
+Without it the USDU node still loads, prints the install command when a
+run needs the engine, and can refine without VSR at `upscale_by = 1`.
 
 ## ComfyUI-H3-Motion-Context
 
@@ -54,4 +107,7 @@ served as the control in the 2026-09-08 investigation recorded in
 `docs/joint-refine-investigation.md`: refining the same pair of clips
 with the same conditioning and seed, it hallucinated on our
 whole-timeline upscaled prior and was clean with its own per-chunk
-upscale, which is what located the fault in the upscaling stage.
+upscale, which is what located the fault in the upscaling stage. Its
+temporal-chunk + per-tile-sampling shape also informed the USDU mode's
+window schedule (which reuses this pack's own H3 Context Windowing
+helpers instead of that pack's code).

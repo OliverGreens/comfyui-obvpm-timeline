@@ -1848,6 +1848,11 @@ const TL_ROLE = {
 // more pin state.
 const TL_UPSCALE_BG = "rgba(28,106,116,0.92)";
 const TL_UPSCALE_HOVER = "rgba(38,132,144,0.95)";
+// The USDU run mode is a different claim again -- the Run refines in PIXEL
+// space through Ultimate SD Upscale -- so it gets its own amber. The three
+// mode buttons must never read as one switch in three positions.
+const TL_USDU_BG = "rgba(150,88,22,0.92)";
+const TL_USDU_HOVER = "rgba(178,108,32,0.95)";
 // sibling-widget channel: Timeline nodes register {folder, offer,
 // forget} here so the Result Preview can hand them a good take or
 // report a deleted one. Frontend-only on purpose -- the graph stays
@@ -2705,6 +2710,11 @@ async function tlFetchClipList() {
 //              its parents and fills the hole between them.
 // "root"    -> the plan's landing: past the last root, with a
 //              bridge-sized hole left behind it for the bridge to fill.
+//              A closing plan's last chunk (planRole "end") is not a root
+//              -- it is the single-pin extend of the last root's tail --
+//              but it has only ONE parent, so there is no lineage to aim
+//              at and appending at the sequence end is where it lands
+//              anyway. Keeping the two answers the same is the contract.
 // A take's own relation is the authority ("bridges", or "extends"/
 // "prepends" when only one pin was recorded); the plan's role only
 // breaks the tie for a take that arrived with no lineage at all -- and
@@ -2723,11 +2733,16 @@ function autoLanding(relation, planRole) {
 // The order is the order of the questions a user asks: is a Run even a
 // generation? is there a schedule to run? can the schedule be read? is
 // there anything left in it?
-function tlAutoBlocked({ upscale, plan }) {
+function tlAutoBlocked({ upscale, usdu, plan }) {
     if (upscale) {
         return "upscaling is on, so a Run refines this whole timeline as "
             + "one piece instead of generating chunks. Switch upscale off "
             + "to run the plan by itself.";
+    }
+    if (usdu) {
+        return "the USDU mode is on, so a Run refines this whole timeline "
+            + "with Ultimate SD Upscale instead of generating chunks. "
+            + "Switch USDU off to run the plan by itself.";
     }
     if (!plan) {
         return "the chunk plan is off, so there is no schedule to run. "
@@ -2742,6 +2757,273 @@ function tlAutoBlocked({ upscale, plan }) {
             + "freely again.";
     }
     return null;
+}
+
+// ---- the plan's slot geometry, module scope -----------------------------
+// chunkplan.py is the authority at Run time; these three are the same
+// arithmetic on this side, so the strip can say where the next chunk lands
+// without asking the server. They sit OUTSIDE buildTimeline -- pure,
+// ES2019, no build state -- so the .mjs test can lift their source text and
+// drive them with the numbers the Python test uses, exactly like
+// test_auto_chunk_plan_gate.mjs drives tlAutoBlocked.
+//
+// Normally the plan is odd: roots (odd chunks) step by the stride and
+// bridges (even chunks) fill the gap between two of them. A soundtrack that
+// ends inside the LAST bridge's head window has nothing left for the root
+// after it -- that root would start at or past the audio end and generate
+// silence -- so it is dropped and the plan CLOSES on the even chunk: a
+// single-pin masked extend of the last root's tail, no right neighbour.
+// Generation order is still roots, each followed by the bridge that
+// completes its pair; the closing extend runs last.
+function tlLastRootFrames(needed, C, W) {
+    // 24 fps (the fr.FPS chunkplan.py reads) and the shared AV grid, 39+51k.
+    // Local on purpose: the test lifts this function by its own source text.
+    const FPS = 24, AV_BASE = 39, AV_STEP = 51;
+    // Nine seconds or more of audio left: a full chunk, nothing to trim.
+    if (needed >= 9 * FPS) return C;
+    // Otherwise the last root only has to reach the end of the soundtrack:
+    // one second of tail past it, floored at 5 s when little is left (a
+    // shorter root gives the model too little to work with).
+    const target = needed < 5 * FPS ? 5 * FPS : needed + FPS;
+    // the shared-AV length closest to that target, ties up
+    const lo = AV_BASE
+        + Math.floor((target - AV_BASE) / AV_STEP) * AV_STEP;
+    const nearest = target <= AV_BASE ? AV_BASE
+        : (target - lo) * 2 < AV_STEP ? lo : lo + AV_STEP;
+    // ... but never shorter than the audio it still has to cover (the root
+    // sits on its slot and the soundtrack must not stick out past it), nor
+    // than the window its preceding bridge already borrows from its head.
+    let cover = AV_BASE;
+    if (needed >= AV_BASE) {
+        cover = AV_BASE
+            + Math.floor((needed - AV_BASE) / AV_STEP) * AV_STEP;
+        if (cover < needed) cover += AV_STEP;
+    }
+    return Math.min(Math.max(nearest, cover, W), C);
+}
+
+function tlClosingExtendFrames(needed, C, W) {
+    // Same local constants as tlLastRootFrames: this is lifted alone too.
+    const AV_BASE = 39, AV_STEP = 51;
+    // The extend shares its first W frames with the last root's tail (the
+    // masked part), so it has to cover the leftover `needed` AFTER them --
+    // and always run at least one AV step past the window, or the mask
+    // would cover the whole take and it would generate nothing new.
+    const want = Math.max(C - W + needed, W + AV_STEP);
+    // snapUp onto the shared AV grid: the smallest 39+51k that is at least
+    // `want` (39 for anything shorter), never lenient the way nearest is
+    const lo = want <= AV_BASE ? AV_BASE
+        : AV_BASE + Math.floor((want - AV_BASE) / AV_STEP) * AV_STEP;
+    const up = want <= lo ? lo : lo + AV_STEP;
+    // past a full chunk the plan would have needed another root instead
+    return Math.min(C, up);
+}
+
+// One plan's slots, in raw timeline frames. `filled` is the set of raw
+// starts already on the timeline (a Set; an array is accepted too, which is
+// how the test hands them over). `base` is the plan's own origin -- the
+// earliest anchor, or the timeline end when nothing is placed yet -- so an
+// anchored plan and an empty one differ by `base` alone.
+function tlChunkSlots(C, W, audioLen, base, filled) {
+    const S = 2 * (C - W);
+    const nRootsFull = audioLen <= C
+        ? 1 : Math.ceil((audioLen - C) / S) + 1;
+    const needed = audioLen - (nRootsFull - 1) * S;
+    // The middle rule of the whole mirror: `needed` is the audio left past
+    // the last root's SLOT, and the root's own first W frames are the
+    // preceding bridge's motion context -- already inside that count. With
+    // needed <= W there is no new audio for a root to say, so the plan
+    // closes on the even chunk instead and its odd total becomes an even one.
+    const closing = nRootsFull >= 2 && needed <= W;
+    const nRoots = closing ? nRootsFull - 1 : nRootsFull;
+    // Only the root a NON-closing plan ends on is shortened; a closing plan
+    // has no short root at all -- its short run is the end chunk.
+    const lastFrames = closing ? C : tlLastRootFrames(needed, C, W);
+    const has = (v) => (filled && typeof filled.has === "function")
+        ? filled.has(v) : !!filled && filled.indexOf(v) >= 0;
+    const roots = [];
+    for (let j = 0; j < nRoots; j++) {
+        roots.push({
+            index: 2 * j + 1, role: "root",
+            raw_start: base + j * S,
+            frames: j === nRoots - 1 ? lastFrames : C,
+        });
+    }
+    const bridges = [];
+    for (let j = 0; j < nRoots - 1; j++) {
+        bridges.push({
+            index: 2 * j + 2, role: "bridge",
+            raw_start: base + j * S + C - W,
+            frames: C,
+            left: base + j * S,
+            right: base + (j + 1) * S,
+        });
+    }
+    // The closing extend: index 2*nRoots (even), one pin, no right
+    // neighbour. It continues the last root's tail -- `left` is that root's
+    // raw start, so it lands against it instead of in a hole -- and it must
+    // reach the end of the soundtrack, which `needed` measures. `kept` is
+    // what reaches the timeline after the overlap it shares with that root.
+    let end = null;
+    if (closing) {
+        const frames = tlClosingExtendFrames(needed, C, W);
+        end = {
+            index: 2 * nRoots, role: "end",
+            raw_start: base + (nRootsFull - 2) * S + C - W,
+            frames, left: base + (nRootsFull - 2) * S,
+            kept: frames - W,
+        };
+    }
+    // chunkplan.generation_order: root 1, root 2, bridge 2, root 3, bridge
+    // 4, ... -- each bridge right after the root that completes its pair. A
+    // closing plan appends the extend last: all it needs is the last root
+    // (and the bridge into it), which is why it does not block anything.
+    const order = [roots[0]];
+    for (let j = 1; j < roots.length; j++) {
+        order.push(roots[j], bridges[j - 1]);
+    }
+    if (end) order.push(end);
+    let next = null;
+    for (const s of order) {
+        if (!has(s.raw_start)) { next = s; break; }
+    }
+    const done = order.filter((s) => has(s.raw_start)).length;
+    // How far into the soundtrack the plan reaches, in raw frames: the end
+    // slot's far edge when the plan closes, else the last root's. Neither
+    // length rule may leave this short of audioLen -- that is their point.
+    const coverage = closing
+        ? end.raw_start + end.frames
+        : roots[roots.length - 1].raw_start + lastFrames;
+    return {
+        C, W, S, nRoots, nRootsFull,
+        // nBridges counts the end as the last bridge: it is the even chunk
+        // that closes what the last normal bridge opened.
+        nBridges: closing ? nRoots : Math.max(0, nRoots - 1),
+        nRuns: order.length, total: order.length,
+        closing, roots, bridges, end, order, next, done, coverage,
+    };
+}
+
+// ---- regenerating ONE chunk of the plan ---------------------------------
+// The plan is a schedule for a whole soundtrack, and it runs unattended for
+// hours. Coming back to it, a bad chunk is a normal outcome: one bridge
+// invented a face, one root drifted. Re-running the whole plan for that is
+// not an option, and neither is a manual pin -- a pin reproduces a
+// continuation, not the thing the plan generated.
+//
+// So a chunk carries its own ⟳, under its ✕: regenerate THIS chunk and
+// nothing else, under exactly the conditions it was first generated with.
+// The two roles keep their own recipes (chunkplan.py / _emit_plan):
+// an ODD chunk is a root -- no pin at all, a fresh generation from the
+// reference and the prompt, on its own forced audio slot; an EVEN chunk is a
+// bridge -- one pass pinned by both neighbouring roots (masked extend of the
+// left root's tail, both-mode arrival into the right root's head), or, when
+// the plan closes on it, the one-pin closing extend of the last root.
+// Nothing else moves: every other take, and therefore the plan itself, stays
+// exactly where it was.
+//
+// The strip's half is only "which chunk": the widget `chunk_pick` carries
+// the chunk's raw_start plus a nonce, and the server re-derives the pins from
+// the timeline it already reads. These three functions are that half -- pure
+// and module-scope so tests/test_chunk_regen.mjs can lift and drive them,
+// exactly the way test_plan_mirror.mjs drives tlChunkSlots.
+
+function tlChunkSlotFor(clip, plan) {
+    // The plan slot a clip on the strip IS, or null. Joined by the take's
+    // saved audio anchor rather than by position: a chunk dragged elsewhere
+    // on the timeline is still its own chunk, and a clip added by hand (no
+    // anchor) is no chunk of the plan at all.
+    if (!clip || !plan || plan.error || plan.pending) return null;
+    const anchor = plan.anchorOf?.get?.(clip);
+    if (anchor == null) return null;
+    const all = [...(plan.roots || []), ...(plan.bridges || []),
+                 ...(plan.end ? [plan.end] : [])];
+    return all.find((s) => s.raw_start === anchor) || null;
+}
+
+function tlChunkPickValue(rawStart, nonce) {
+    // What `chunk_pick` is set to for one regeneration. The nonce is not
+    // decoration: the widget value is part of the execution cache key, so
+    // regenerating the same chunk twice with the same plan must not be
+    // served from the first run's cache.
+    return `${Math.round(Number(rawStart))}@${nonce}`;
+}
+
+function tlChunkRoleLabel(role) {
+    // The plan's own words for a slot (chunkplan._role_label).
+    return role === "root" ? "root"
+        : role === "end" ? "closing extend" : "bridge";
+}
+
+// The runs one press of a chunk's ⟳ has to queue, in order.
+//
+// A chunk is not repaired in isolation, because the takes around it were
+// GENERATED from it. An even chunk (bridge, closing extend) is a pure
+// consumer: its pins are the two roots, nothing is generated from it, so
+// its own recipe already is the whole fix -- one run.
+//
+// An odd chunk (root) is a producer, and that is the asymmetry: the bridge
+// after it starts from a HARD hold of its tail, and the bridge before it was
+// generated as an arrival into its head. Regenerate the root alone and both
+// of those joins become "no recorded relation" -- a butt join with only the
+// level/crossfade repairs, and the tail's error is already baked into the
+// next bridge's opening. So the root comes back fresh (its own recipe: no
+// pin, forced audio slot) and then every neighbour that consumed it is
+// re-run pinned to the NEW take: the bridge after it, then the bridge before
+// it. Two runs at the strip's ends, three in the middle -- and each frame is
+// still sampled exactly once.
+//
+// Module scope and pure, like tlChunkSlotFor: tests/test_chunk_regen.mjs
+// lifts this and drives it against the same slot numbers the Python side
+// pins down, so the strip cannot queue a different set of runs than the
+// scenario it describes.
+function tlChunkRegenSteps(slot, plan, entries) {
+    if (!slot) return [];
+    if (slot.role !== "root") return [slot];
+    const has = (anchor) => {
+        const c = plan?.clipAt?.get?.(anchor);
+        return !!(c && entries?.some((e) => e.clip === c));
+    };
+    // The neighbours ABOVE the root in the plan are bridges, and their
+    // windows overlap it by exactly the bridge window: the bridge before
+    // holds the root's head, the bridge after holds its tail. That is also
+    // how they are found -- by the anchors the plan cut them at.
+    const d = Number(plan?.C) - Number(plan?.W);
+    const all = [...(plan?.bridges || []), ...(plan?.end ? [plan.end] : [])];
+    const steps = [slot];
+    if (Number.isFinite(d)) {
+        const after = all.find((s) => s.raw_start === slot.raw_start + d);
+        if (after && has(after.raw_start)) steps.push(after);
+    }
+    if (Number.isFinite(d)) {
+        const before = all.find((s) => s.raw_start === slot.raw_start - d);
+        if (before && has(before.raw_start)) steps.push(before);
+    }
+    return steps;
+}
+
+function tlChunkRegenBlocker(slot, plan, entries) {
+    // Why this chunk cannot be regenerated right now, or "" when it can.
+    // A root needs nothing -- it is a fresh generation. A bridge needs BOTH
+    // roots it is pinned between, and the closing extend its one root,
+    // because those takes are the motion context the server slices; a
+    // missing neighbour would otherwise fail the run minutes into the queue.
+    if (!slot) return "this clip is not one of the plan's chunks";
+    if (slot.role === "root") return "";
+    const has = (anchor) => {
+        const c = plan?.clipAt?.get?.(anchor);
+        return !!(c && entries?.some((e) => e.clip === c));
+    };
+    if (slot.role === "end") {
+        return has(slot.left) ? ""
+            : "the root this closing extend continues is not on the "
+              + "timeline";
+    }
+    if (!has(slot.left) || !has(slot.right)) {
+        return "one of the roots this bridge is pinned between is not on "
+            + "the timeline";
+    }
+    return "";
 }
 
 app.registerExtension({
@@ -3350,10 +3632,10 @@ app.registerExtension({
             runModeBtn.addEventListener("mouseleave", paintRunMode);
             runModeBtn.addEventListener("click", () => {
                 if (!runModeWidget) return;
-                runModeWidget.value = !upscaleMode();
-                // through the widget's own callback, so a value set from
-                // here and one set from anywhere else take the same road
-                runModeWidget.callback?.(runModeWidget.value);
+                // The three run modes are ONE choice (see setRunMode): picking
+                // this one clears the other two through their own callbacks.
+                // Clicking the active one returns to generation.
+                setRunMode(nextRunMode(currentRunMode(), "upscale"));
             });
             // Every route into the value repaints: the button paints
             // itself, and the strip repaints because the badges, the
@@ -3385,12 +3667,17 @@ app.registerExtension({
             paintRunMode();
 
             // ---- chunk plan (toolbar, before upscale) -----------------
-            // Odd-first generation: the `chunk_plan` BOOLEAN. While it
+            // Plan-first generation: the `chunk_plan` BOOLEAN. While it
             // is on, Run walks chunkplan.py's schedule by itself -- the
             // odd chunks (1, 3, 5...) are independent ROOT generations
             // and the even chunks bridge the gaps one pass each, run
             // interleaved right after the root that completes their
-            // pair -- and the manual pin row goes quiet. Same toolbar
+            // pair. When the soundtrack ends inside the final bridge, the
+            // last odd root is dropped and the plan closes on one more
+            // EVEN chunk instead: a single-pin extend of the last root's
+            // tail with no right neighbour, so the run count stays even
+            // instead of generating a root over silence. The manual pin
+            // row goes quiet while any of that is on. Same toolbar
             // treatment as upscale: the widget hides, a fixed-label
             // button carries the state in its fill. The fill is the
             // PIN purple, not the upscale teal: the plan is a pin (it
@@ -3404,6 +3691,18 @@ app.registerExtension({
             }
             const bridgeWindowWidget = node.widgets?.find(
                 (w) => w.name === "bridge_window");
+            // Which chunk a Run REGENERATES instead of generating the next
+            // one (the ⟳ under a chunk's ✕). One widget, because a Run only
+            // has one recipe at a time: "<raw_start>@<nonce>", empty for the
+            // ordinary "plan's next chunk" behaviour. Hidden -- the strip is
+            // its only writer -- but declared and serialized, because the
+            // value has to reach the server inside the queued prompt.
+            const chunkPickWidget = node.widgets?.find(
+                (w) => w.name === "chunk_pick");
+            if (chunkPickWidget) {
+                chunkPickWidget.hidden = true;
+                (chunkPickWidget.options ??= {}).hidden = true;
+            }
             function chunkPlanMode() {
                 const v = chunkPlanWidget?.value;
                 return v === true || v === "true" || v === "1";
@@ -3425,7 +3724,11 @@ app.registerExtension({
                       + "(1, 3, 5...) are independent root takes and the "
                       + "even chunks bridge the gaps in one pass each, "
                       + "run interleaved: 1, 3, 2, 5, 4, 7, 6... so every "
-                      + "frame is sampled exactly once. The plan owns the "
+                      + "frame is sampled exactly once. A soundtrack that "
+                      + "ends inside the final bridge closes the plan on "
+                      + "one more even chunk -- a single-pin extend of the "
+                      + "last root's tail, no final root over silence -- "
+                      + "so the total stays even. The plan owns the "
                       + "pin: prepend/extend go quiet while it is on. "
                       + "Click to generate the normal way."
                     : "OFF: Run generates the next take from the pin "
@@ -3439,9 +3742,9 @@ app.registerExtension({
             chunkPlanBtn.addEventListener("mouseleave", paintChunkPlan);
             chunkPlanBtn.addEventListener("click", () => {
                 if (!chunkPlanWidget) return;
-                chunkPlanWidget.value = !chunkPlanMode();
-                // through the widget's own callback, like upscale
-                chunkPlanWidget.callback?.(chunkPlanWidget.value);
+                // radio, like upscale: selecting the plan clears USDU and the
+                // refine mode, so a Run can only mean one thing
+                setRunMode(nextRunMode(currentRunMode(), "plan"));
             });
             if (chunkPlanWidget) {
                 const prevCp = chunkPlanWidget.callback;
@@ -3474,6 +3777,105 @@ app.registerExtension({
                 };
             }
             paintChunkPlan();
+
+            // ---- USDU (toolbar, third run mode) ----------------------
+            // The USDU mode: a Run refines the whole timeline in pixel space
+            // with Ultimate SD Upscale's tile V2V, one temporal window at a
+            // time, each window under its owning clip's own .cond, upscaled
+            // first by RTX Video Super Resolution. Same toolbar treatment as
+            // the other two modes: the widget hides, a fixed-label button
+            // carries the state in its fill. Amber, because this is a third
+            // claim about what a Run does, not a third position of one switch.
+            const usduWidget = node.widgets?.find((w) => w.name === "usdu");
+            if (usduWidget) {
+                usduWidget.hidden = true;
+                (usduWidget.options ??= {}).hidden = true;
+            }
+            function usduMode() {
+                const v = usduWidget?.value;
+                return v === true || v === "true" || v === "1";
+            }
+            const usduBtn = mkBtn("USDU", "");
+            usduBtn.style.minWidth = "90px";
+            function paintUsdu() {
+                const on = usduMode();
+                // themePalette(), not PAL: same TDZ reason as snapBtn
+                const P = themePalette();
+                usduBtn.style.background = on ? TL_USDU_BG : P.rest;
+                usduBtn.style.borderColor = on ? "transparent" : P.edge;
+                usduBtn.style.color = on ? "#fff" : P.text;
+                usduBtn.title = on
+                    ? "ON: Run refines this whole timeline with Ultimate SD "
+                      + "Upscale -- tiled V2V in temporal windows, each "
+                      + "window sampling under its own clip's prompt and "
+                      + "references, upscaled by RTX Video Super Resolution. "
+                      + "Renders the full sequence. Click to generate again."
+                    : "OFF: Run generates the next take from the pin below. "
+                      + "Click to refine this timeline with Ultimate SD "
+                      + "Upscale instead of the joint latent refine.";
+            }
+            usduBtn.addEventListener("mouseenter", () => {
+                usduBtn.style.background = usduMode()
+                    ? TL_USDU_HOVER : "rgba(127,127,127,0.3)";
+            });
+            usduBtn.addEventListener("mouseleave", paintUsdu);
+            usduBtn.addEventListener("click", () => {
+                if (!usduWidget) return;
+                setRunMode(nextRunMode(currentRunMode(), "usdu"));
+            });
+            if (usduWidget) {
+                const prevUsdu = usduWidget.callback;
+                usduWidget.callback = function (...args) {
+                    const r = prevUsdu?.apply(this, args);
+                    // A loop that kept queueing would be refining the same
+                    // timeline over and over. Guarded: the callback can fire
+                    // while the node is still being built.
+                    try {
+                        if (autoOn) {
+                            stopAuto(usduMode()
+                                ? "the USDU mode was switched on."
+                                : "the Run mode was changed mid-run.");
+                        }
+                    } catch (err) { /* not yet */ }
+                    paintUsdu();
+                    node.setDirtyCanvas?.(true, true);
+                    try { void refresh(); } catch (err) { /* not yet */ }
+                    return r;
+                };
+            }
+            // One helper for all three: the modes are a radio, not three
+            // independent switches. Writing through each widget's own
+            // callback keeps a click and a value written from anywhere else
+            // on the same road (refresh, loop guard and repaint included).
+            function currentRunMode() {
+                if (usduMode()) return "usdu";
+                if (upscaleMode()) return "upscale";
+                if (chunkPlanMode()) return "plan";
+                return null;
+            }
+            function nextRunMode(current, clicked) {
+                // Radio rule: one mode at a time, and clicking the active
+                // one returns to generation. Pure so the .mjs test can pin
+                // it without a ComfyUI graph in the room.
+                return current === clicked ? null : clicked;
+            }
+            function setRunMode(mode) {
+                const want = { plan: false, upscale: false, usdu: false };
+                if (mode) want[mode] = true;
+                for (const [w, value] of [
+                    [chunkPlanWidget, want.plan],
+                    [runModeWidget, want.upscale],
+                    [usduWidget, want.usdu],
+                ]) {
+                    if (!w || !!w.value === value) continue;
+                    w.value = value;
+                    w.callback?.(value);
+                }
+                paintRunMode();
+                paintChunkPlan();
+                paintUsdu();
+            }
+            paintUsdu();
 
             // ---- the plan, mirrored client-side ----------------------
             // chunkplan.py stays authoritative at Run time; this mirror
@@ -3571,9 +3973,7 @@ app.registerExtension({
                 }
                 const audioLen = planAudioFrames(track);
                 if (!audioLen) return { pending: true };
-                const L = C, S = C + L - 2 * W;
-                const nOdd = audioLen <= C
-                    ? 1 : Math.ceil((audioLen - C) / S) + 1;
+                const L = C, S = 2 * (C - W);
                 const filled = new Set();
                 const anchorOf = new Map();   // clip -> raw_start
                 entries.forEach((e, k) => {
@@ -3592,43 +3992,29 @@ app.registerExtension({
                 } else {
                     base = totalFrames;
                 }
-                const roots = [], bridges = [];
-                for (let j = 0; j < nOdd; j++) {
-                    roots.push({ index: 2 * j + 1, role: "root",
-                                 raw_start: base + j * S, frames: C });
-                }
-                for (let j = 0; j < nOdd - 1; j++) {
-                    bridges.push({ index: 2 * j + 2, role: "bridge",
-                                   raw_start: base + j * S + C - W,
-                                   frames: L, left: base + j * S,
-                                   right: base + (j + 1) * S });
-                }
+                // The slots and the generation order are module-level
+                // arithmetic (tlChunkSlots), the same the .mjs test drives;
+                // this only adds what the strip needs on top: which clip
+                // each filled anchor belongs to.
+                const slots = tlChunkSlots(C, W, audioLen, base, filled);
                 const clipAt = new Map();     // raw_start -> clip
                 for (const [clip, a] of anchorOf) clipAt.set(a, clip);
-                // chunkplan.generation_order: root 1, root 2, bridge 2,
-                // root 3, bridge 4, ... -- each bridge right after the
-                // root that completes its pair
-                const order = [roots[0]];
-                for (let j = 1; j < roots.length; j++) {
-                    order.push(roots[j], bridges[j - 1]);
-                }
-                let next = null;
-                for (const s of order) {
-                    if (!filled.has(s.raw_start)) { next = s; break; }
-                }
-                const done = order
-                    .filter((s) => filled.has(s.raw_start)).length;
-                return { C, W, L, S, nOdd, base, roots, bridges, filled,
-                         next, done, anchorOf, clipAt, gap: C - 2 * W,
-                         audioLen,
-                         total: roots.length + bridges.length };
+                return { C, W, L, S, base, roots: slots.roots,
+                         bridges: slots.bridges, filled, next: slots.next,
+                         done: slots.done, anchorOf, clipAt,
+                         gap: C - 2 * W, audioLen, total: slots.nRuns,
+                         end: slots.end, closing: slots.closing,
+                         nRoots: slots.nRoots,
+                         nRootsFull: slots.nRootsFull };
             }
             function planLanding(p = lastPlan) {
                 // where the plan's next chunk sits ON THE TIMELINE, in
                 // timeline frames: a root lands past the last placed
                 // root with exactly one undelivered bridge (C - 2W) of
                 // hole between; a bridge lands in the hole between its
-                // two roots
+                // two roots; a closing extend has only a LEFT root, so it
+                // lands right after that root's clip, no hole at all --
+                // the frames it actually delivers (kept) start there.
                 if (!p || !p.next) return null;
                 const es = lastEntries;
                 if (p.next.role === "root") {
@@ -3638,10 +4024,31 @@ app.registerExtension({
                     const pc = prev ? p.clipAt.get(prev.raw_start) : null;
                     const pi = pc != null
                         ? es.findIndex((e) => e.clip === pc) : -1;
+                    // p.next.frames, not p.C: a plan that ends on a root
+                    // may cut that root to the audio it still has, and the
+                    // band has to be as long as the run it describes
                     return { start: pi >= 0
                                  ? cumStarts[pi] + playedArr[pi] + p.gap
                                  : totalFrames,
-                             frames: p.C, gapIdx: -1, plan: true };
+                             frames: p.next.frames, gapIdx: -1, plan: true };
+                }
+                if (p.next.role === "end") {
+                    // the single pin's clip is the last root: the extend
+                    // continues its tail, so its delivered part begins at
+                    // that clip's end (the W overlapping frames are inside
+                    // the root's own length, not added again)
+                    const lc = p.clipAt.get(p.next.left);
+                    const li = lc != null
+                        ? es.findIndex((e) => e.clip === lc) : -1;
+                    if (li >= 0) {
+                        return { start: cumStarts[li] + playedArr[li],
+                                 frames: p.next.kept, gapIdx: -1,
+                                 plan: true };
+                    }
+                    // the root it extends is not on the strip yet: mark the
+                    // end of the timeline with the length the run will add
+                    return { start: totalFrames, frames: p.next.kept,
+                             gapIdx: -1, plan: true };
                 }
                 const lc = p.clipAt.get(p.next.left);
                 const rc = p.clipAt.get(p.next.right);
@@ -3734,7 +4141,7 @@ app.registerExtension({
             function paintAuto() {
                 const P = themePalette();   // PAL is in its TDZ at build
                 const why = tlAutoBlocked({
-                    upscale: upscaleMode(), plan: autoPlan(),
+                    upscale: upscaleMode(), usdu: usduMode(), plan: autoPlan(),
                 });
                 const p = autoPlan();
                 if (autoOn) {
@@ -3800,7 +4207,7 @@ app.registerExtension({
             }
             autoBtn.addEventListener("mouseenter", () => {
                 if (!autoOn && tlAutoBlocked({
-                    upscale: upscaleMode(), plan: autoPlan(),
+                    upscale: upscaleMode(), usdu: usduMode(), plan: autoPlan(),
                 })) return;
                 autoBtn.style.background = autoOn
                     ? "#379461" : "rgba(127,127,127,0.3)";
@@ -3919,7 +4326,14 @@ app.registerExtension({
                     }
                 } else {
                     addClipToSequence(clip);
-                    autoNote = "added " + name + " as the next root";
+                    // The plan's last chunk is not always a root: a closing
+                    // plan ends on the single-pin extend, which appends the
+                    // same way (no hole behind it) but should not be called
+                    // a root in the note.
+                    autoNote = "added " + name
+                        + (planRole === "end"
+                            ? " as the closing extend"
+                            : " as the next root");
                 }
                 if (seqWidget.value === was) {
                     // The placement reported something and changed NOTHING
@@ -4207,12 +4621,747 @@ app.registerExtension({
                     return;
                 }
                 if (tlAutoBlocked({
-                    upscale: upscaleMode(), plan: autoPlan(),
+                    upscale: upscaleMode(), usdu: usduMode(), plan: autoPlan(),
                 })) return;
+                // A regeneration walks one or more slots, and the loop's
+                // first act would be to claim its next run as its own chunk --
+                // placing the take twice, from two readers. One writer at a
+                // time; `regen` is declared with the rest of that machinery
+                // below, and this handler only ever runs long after it.
+                if (regen) {
+                    autoToast("a chunk is regenerating now ("
+                        + regenProgressLabel(regen) + "); wait for it to "
+                        + "finish, then run the plan.");
+                    return;
+                }
                 void startAuto();
             });
             container.appendChild(autoBtn);
             paintAuto();
+
+            // ---- regenerate a chunk (the ⟳ under its ✕) ---------------
+            // The plan runs unattended for a whole soundtrack, so a bad chunk
+            // is a normal thing to come back to: a bridge that invented a
+            // face, a root whose lip-sync drifted. A manual pin cannot repair
+            // one (a pin is a CONTINUATION, not the thing the plan
+            // generated), and re-running the plan skips every slot that
+            // already has a take.
+            //
+            // What one press does follows from who generated what:
+            //
+            //   an EVEN chunk (bridge, closing extend) is a pure CONSUMER.
+            //   Its pins are the two roots and nothing is generated FROM it,
+            //   so its own recipe IS the whole fix -- ONE run, and both joins
+            //   come back measured-seamless by construction.
+            //
+            //   an ODD chunk (root) is a PRODUCER, and that asymmetry is what
+            //   this cascade exists for: the bridge AFTER it starts from a
+            //   hard hold of its tail (which is exactly how a bad lip-sync at
+            //   the end of a root poisons the next chunk), and the bridge
+            //   BEFORE it was generated as an arrival into its head. Regenerate
+            //   the root alone and both joins become "no recorded relation" --
+            //   a butt join with only the level/crossfade repairs. So the root
+            //   comes back fresh (no pin, forced audio slot) and then every
+            //   neighbour that consumed it is re-run pinned to the NEW take:
+            //   the bridge after it, then the bridge before it. Two runs at
+            //   the strip's ends, three in the middle -- and every frame is
+            //   still sampled exactly once.
+            //
+            // The strip shows the walk as 1/3 · 2/3 · 3/3 on the ⟳ of the
+            // chunk generating now (a ✓ stays on the ones already re-run, a …
+            // on the ones still queued), and the next-run row says it too.
+            //
+            // Each step is an ordinary PLANNED SLOT run: the server's
+            // chunk_pick names the slot and re-derives that slot's own recipe
+            // (chunkplan.plan(pick=...) -> nodes_assemble._emit_plan), so the
+            // re-run bridges pick up the take the step before just placed --
+            // the plan resolves everything through saved audio anchors.
+            // What comes back is a NEW take for the SAME slot, so the take it
+            // replaces is swapped out of the sequence at the same position and
+            // then deleted: two takes on one anchor would leave the plan
+            // reading whichever it found first, and the orphaned file would
+            // keep showing up in the clip picker.
+            let regen = null;   // {steps:[{slot, clip}], at, take, candidate,
+                                //  rejected, validating, finishing, queueing,
+                                //  queuedAt, sawEnd, haltedAt, haltWhy,
+                                //  skipped, stop} while one regeneration runs
+            function regenStep(r) {
+                return r && r.steps ? (r.steps[r.at] ?? null) : null;
+            }
+            // "chunk 5 (root) — step 1 of 3", for toasts and the run bar.
+            function regenProgressLabel(r) {
+                const step = regenStep(r);
+                return (step ? regenLabel(step.slot) : "this chunk")
+                    + " — step " + ((r?.at ?? 0) + 1) + " of "
+                    + (r?.steps?.length ?? 1);
+            }
+            function regenLabel(slot) {
+                return slot
+                    ? "chunk " + slot.index + " ("
+                      + tlChunkRoleLabel(slot.role) + ")"
+                    : "this chunk";
+            }
+            function regenToast(detail, severity) {
+                try {
+                    app.extensionManager?.toast?.add?.({
+                        severity: severity ?? "info",
+                        summary: "Chunk regenerate", detail,
+                        life: severity === "success" ? 9000 : 6000,
+                    });
+                } catch (err) { /* toast API absent */ }
+                // Readable after the fact: a run is minutes long.
+                console.info("[obvpm h3] chunk regenerate: " + detail);
+            }
+            function abortRegen(why) {
+                const r = regen;
+                regen = null;
+                disarmRegenPoll();
+                void refresh();     // every ⟳ comes back
+                // Say what a partial cascade leaves behind: after a failure
+                // the strip has to be readable on its own, without a console.
+                const done = r && r.at > 0
+                    ? " Steps 1-" + r.at + " of " + r.steps.length
+                      + " were already replaced and stay on the timeline; the "
+                      + "rest are unchanged."
+                    : "";
+                regenToast(why + done, "warn");
+            }
+            // The new take goes into the OLD take's line. Its cut overrides
+            // and join settings stay put: they describe the join at that
+            // position in the cut, and the replacement plays in the same
+            // place.
+            function resequenceLine(oldClip, newClip) {
+                const es = tlParseSequence(seqWidget.value);
+                const at = entryLines();
+                const idx = es.findIndex((e) => e.clip === oldClip);
+                if (idx < 0) return false;
+                const lines = currentLines();
+                es[idx].clip = newClip;
+                lines[at[idx]] = tlFormatLine(es[idx]);
+                setSequence(lines.join("\n"));
+                return true;
+            }
+            // The take a regeneration replaced is rejected by definition: its
+            // MP4, mctx sidecar and conditioning cache are per-take files, and
+            // every timeline (and the clip picker) would otherwise keep
+            // offering a file that no longer exists.
+            async function forgetReplacedTake(clip) {
+                // Never delete a take the sequence still names: an undo (or a
+                // pasted line) during this step can put the old line back, and
+                // a file the timeline still points at is worse than an orphan
+                // -- the plan would read that slot as unfilled and the export
+                // would fail on a missing clip.
+                if (tlParseSequence(seqWidget.value).some(
+                        (e) => e.clip === clip)) {
+                    regenToast("the take " + clip + " is back on the timeline, "
+                        + "so it was NOT deleted. The regenerated take is on "
+                        + "disk, unplaced.", "warn");
+                    return;
+                }
+                try {
+                    const resp = await api.fetchApi("/obvpm/h3/delete_take", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ path: clip }),
+                    });
+                    if (!resp.ok) throw new Error(await resp.text());
+                } catch (err) {
+                    regenToast("the take this regeneration replaced (" + clip
+                        + ") could not be deleted: "
+                        + String(err?.message ?? err) + ". It is off the "
+                        + "timeline but still on disk.", "warn");
+                }
+                tlMetaCache.delete(clip);
+                tlFramesCache.delete(clip);
+                // Every OTHER timeline forgets it. NOT this one: its line was
+                // already replaced with the new take, and `forget` works on
+                // this node's `lastEntries` index -- a superseded refresh (the
+                // theme observer, the sequence textarea's debounce, any widget
+                // callback) can leave that array one step behind, and then it
+                // would splice the line the NEW take just took.
+                for (const [id, t] of TL_REGISTRY) {
+                    if (id === node.id) continue;
+                    t.forget?.(clip);
+                }
+                try {
+                    allPickerClips = allPickerClips.filter((c) => c !== clip);
+                    populatePicker();
+                } catch (err) { /* not built yet: a refresh repopulates it */ }
+            }
+            // Why the take a run hands back is NOT the chunk that was asked
+            // for, or "" when it is. Its saved audio anchor is the proof --
+            // that anchor is also the thing the plan reads -- so a missing one
+            // is a FAILURE, not a pass:
+            //
+            //   * the soundtrack row was re-pointed or cleared while the run
+            //     was queued, so the take belongs to another grid;
+            //   * the run was not a generation at all (a refine/whole-timeline
+            //     render writes no timeline audio);
+            //
+            // and placing either into a chunk's line would leave the plan
+            // reading that slot as EMPTY while the take it replaced is already
+            // deleted -- the next Run would generate it again.
+            async function regenMisfit(step, take) {
+                const want = Number(step?.slot?.raw_start);
+                if (!Number.isFinite(want)) {
+                    // Fail CLOSED: a slot with no number cannot be checked,
+                    // and an unchecked take must not be placed.
+                    return "this chunk has no audio slot to check the take "
+                        + "against";
+                }
+                const track = tlAudioTrack();
+                if (!track) {
+                    return "the audio row is empty now, so this take has no "
+                        + "anchor this timeline can check";
+                }
+                const got = tlAnchorRecord(await tlClipMeta(take), track);
+                if (got == null) {
+                    return "it carries no audio anchor for this soundtrack "
+                        + "(it was rendered against another row, or it is a "
+                        + "whole-timeline render rather than this chunk)";
+                }
+                if (Number(got) !== want) {
+                    return "its audio anchor is frame " + Number(got)
+                        + ", but this chunk starts at frame " + want;
+                }
+                return "";
+            }
+            // Queue the step the cascade is sitting on.
+            async function queueRegenStep() {
+                const r = regen;
+                const step = regenStep(r);
+                if (!r || !step) {
+                    regen = null;
+                    void refresh();
+                    return;
+                }
+                const n = r.steps.length;
+                try {
+                    if (!chunkPickWidget) {
+                        throw new Error("this node has no chunk_pick widget "
+                            + "(a workflow created before it): reload the "
+                            + "page so the widgets are rebuilt from the node "
+                            + "definition");
+                    }
+                    if (typeof app.queuePrompt !== "function") {
+                        throw new Error("this ComfyUI build exposes no "
+                            + "queuePrompt to queue a run from a node");
+                    }
+                    // Re-checked before EVERY step, not just at the start: a
+                    // Run in another mode ignores chunk_pick (or has no plan
+                    // to pick from), so walking on would generate something
+                    // else while this chunk's counters still claim otherwise.
+                    if (!chunkPlanMode() || upscaleMode() || usduMode()) {
+                        throw new Error("the chunk plan is no longer the run "
+                            + "mode (chunk plan off, or a refine mode is on), "
+                            + "so a Run now would not generate this chunk");
+                    }
+                    // ...and the PLAN ITSELF must not have been re-cut under
+                    // the walk. chunk_pick names a raw start, and the same
+                    // start is a different chunk under a different chunk
+                    // length / bridge window / soundtrack (C=192, W=39 makes
+                    // frame 306 a root; C=141, W=39 makes it a bridge), so
+                    // the server would emit another chunk's recipe while this
+                    // step still believes it is the old one.
+                    const plan = lastPlan;
+                    const current = plan && !plan.error && !plan.pending
+                        ? [...(plan.roots || []), ...(plan.bridges || []),
+                           ...(plan.end ? [plan.end] : [])]
+                            .find((s) => s.raw_start === step.slot.raw_start)
+                        : null;
+                    if (!current || current.role !== step.slot.role
+                            || current.frames !== step.slot.frames) {
+                        throw new Error("the plan changed while this "
+                            + "regeneration was running (chunk length, "
+                            + "bridge window or soundtrack), so "
+                            + regenLabel(step.slot) + " is a different chunk "
+                            + "now. Start the regeneration again");
+                    }
+                    // app.queuePrompt queues its request into an array and
+                    // returns FALSE while another call is already draining it
+                    // (see waitForQueueSlot): the request is still submitted,
+                    // but later, by that call, after our finally cleared the
+                    // pick. So only queue when no other queue call is in
+                    // flight, or the widget value cannot be trusted to reach
+                    // this step's prompt.
+                    if (!(await waitForQueueSlot())) {
+                        throw new Error("another queue operation was still "
+                            + "running; nothing was queued");
+                    }
+                    if (regen !== r) return;    // cancelled while waiting
+                    const token = ++regenQueueToken;
+                    r.queueing = true;
+                    r.queueAt = Date.now();
+                    r.queuedAt = 0;
+                    r.take = null;
+                    r.candidate = null;
+                    r.rejected = null;
+                    r.sawEnd = false;
+                    r.haltedAt = 0;
+                    r.haltWhy = "";
+                    r.skipped = [];
+                    void refresh();     // the strip shows this step now
+                    chunkPickWidget.value =
+                        tlChunkPickValue(step.slot.raw_start, Date.now());
+                    let ok = null;
+                    try {
+                        ok = await app.queuePrompt(-1, 1);
+                    } finally {
+                        // The prompt was serialized by now, so the widget
+                        // goes back to "no pick": an ordinary Run queued
+                        // afterwards must generate the plan's NEXT chunk,
+                        // not this one again. Only when this call still owns
+                        // it: an aborted step must not wipe the pick a NEW
+                        // cascade has just set.
+                        if (token === regenQueueToken) {
+                            chunkPickWidget.value = "";
+                        }
+                        r.queueing = false;
+                        // The age the queue watch counts from starts here,
+                        // once the prompt is really in the queue.
+                        if (regen === r) r.queuedAt = Date.now();
+                        // A take reported while the call was in flight was
+                        // held back by finishRegen: place it now.
+                        if (regen === r && r.pendingFinish) {
+                            r.pendingFinish = false;
+                            void finishRegen();
+                        }
+                    }
+                    // This frontend's queuePrompt answers a BOOLEAN, and now
+                    // that no other call was in flight, false really does mean
+                    // the prompt was not queued (node errors).
+                    if (ok === false) {
+                        throw new Error("the queue did not take this run (node "
+                            + "errors); nothing was generated");
+                    }
+                    armRegenPoll();
+                    regenToast("regenerating " + regenLabel(step.slot)
+                        + (n > 1 ? " (step " + (r.at + 1) + " of " + n + ")"
+                                 : "")
+                        + " with the conditions it was generated with ...",
+                        "info");
+                } catch (err) {
+                    r.queueing = false;
+                    abortRegen("could not queue step " + (r.at + 1) + " of "
+                        + n + " (" + regenLabel(step.slot) + "): "
+                        + String(err?.message ?? err) + ".");
+                }
+            }
+            // A step's run finished: place its take, drop the one it replaced,
+            // then walk to the next step -- or stop, if that was the last one
+            // (or the user asked to stop after it).
+            //
+            // Re-entrant-safe on purpose: the executed payload and the queue
+            // watch can both arrive, and this body awaits a metadata fetch, a
+            // refresh and an HTTP delete. A second entry must not abort the
+            // cascade the first one is in the middle of placing, and a throw
+            // here must not leave `regen` set with the ⟳ greyed for ever.
+            async function finishRegen() {
+                const r = regen;
+                const step = regenStep(r);
+                if (!r || !step) {
+                    regen = null;
+                    void refresh();
+                    return;
+                }
+                if (r.finishing) return;
+                // A take can be reported before the queue call resolves (the
+                // frontend awaits the queue panel update after the POST, so
+                // the first frames can beat the promise). Placing it then
+                // would race the very call that set `chunk_pick` and the
+                // step's own queue bookkeeping, so it waits for that call.
+                if (r.queueing) {
+                    r.pendingFinish = true;
+                    return;
+                }
+                const n = r.steps.length;
+                const what = regenLabel(step.slot);
+                const take = r.take;
+                r.finishing = true;
+                r.phaseAt = Date.now();
+                r.take = null;
+                r.queuedAt = 0;         // the queue watch is done with this step
+                try {
+                    if (!take) {
+                        throw new Error("the run reported no take this "
+                            + "timeline would accept"
+                            + (folderValue()
+                                ? " (its base_folder is \"" + folderValue()
+                                  + "\"; a Result Preview must be wired for "
+                                  + "the run to report a take)"
+                                : "")
+                            + (r.skipped.length
+                                ? "; it saved " + r.skipped.join(", ")
+                                : ""));
+                    }
+                    // The take was already matched to this chunk's audio
+                    // anchor by claimRegenTake, before it got here.
+                    if (regen !== r) return;    // cancelled while validating
+                    if (!resequenceLine(step.clip, take)) {
+                        throw new Error(what + " left the timeline while its "
+                            + "take was generating: "
+                            + take.split("/").pop() + " was saved but not "
+                            + "placed -- add it by hand if you want it. "
+                            + "Nothing else changed");
+                    }
+                    await refresh();
+                    // Deletion runs even if the walk was cancelled just now:
+                    // the line has already been replaced, so the old file is
+                    // no longer referenced.
+                    await forgetReplacedTake(step.clip);
+                    console.info("[obvpm h3] chunk regenerate: step "
+                        + (r.at + 1) + "/" + n + " " + what + ": "
+                        + step.clip.split("/").pop() + " -> "
+                        + take.split("/").pop());
+                } catch (err) {
+                    r.finishing = false;
+                    r.phaseAt = 0;
+                    abortRegen(String(err?.message ?? err) + ".");
+                    return;
+                }
+                r.finishing = false;
+                r.phaseAt = 0;
+                if (regen !== r) return;        // cancelled while placing
+                r.at += 1;
+                if (r.stop) {
+                    regen = null;
+                    disarmRegenPoll();
+                    void refresh();
+                    regenToast("stopped after step " + r.at + " of " + n
+                        + ": " + what + " is regenerated and the chunks that "
+                        + "ran before it are re-pinned. The steps after it "
+                        + "were left as they were, so a join there may not be "
+                        + "re-pinned.", "warn");
+                    return;
+                }
+                if (r.at >= n) {
+                    const all = r.steps.map((s) => regenLabel(s.slot));
+                    regen = null;
+                    disarmRegenPoll();
+                    void refresh();
+                    regenToast(all.length === 1
+                        ? all[0] + " regenerated. Every other chunk is "
+                          + "untouched."
+                        : "regenerated " + all[0] + " and re-pinned "
+                          + all.slice(1).join(", ") + " to it ("
+                          + all.length + " runs). Every other chunk is "
+                          + "untouched.", "success");
+                    return;
+                }
+                await queueRegenStep();
+            }
+            // ---- when is this step's run over? -------------------------
+            // NOT from the event stream alone. This frontend's
+            // `app.queuePrompt` returns a BOOLEAN, not a prompt id (checked
+            // against comfyui_frontend_package 1.58.5), so "the next run to
+            // start after we queued" is not provably ours -- and every queue
+            // call is sent with front:true, so a Run clicked AFTER ours can
+            // start first. A start frame can also arrive before the queue
+            // call returns, and execution_success can be lost to a
+            // reconnect. Each of those used to leave every ⟳ greyed for ever
+            // with the take stranded on disk, because the only backstop was
+            // another event.
+            //
+            // So the walk WATCHES THE QUEUE: while a step is in flight a
+            // timer asks the server what is left to run, and the step is over
+            // when the queue is idle -- with a take (place it) or without one
+            // (abort). A timer cannot be missed, /queue is the server's own
+            // answer rather than an inference, and the take itself is matched
+            // by its saved audio anchor (regenMisfit), which is the only
+            // thing that actually identifies the chunk -- a prompt id would
+            // only identify the request.
+            const REGEN_POLL_MS = 2500;
+            let regenPoll = null;
+            function armRegenPoll() {
+                if (regenPoll != null) return;
+                regenPoll = setInterval(() => { void pollRegen(); },
+                                        REGEN_POLL_MS);
+            }
+            function disarmRegenPoll() {
+                if (regenPoll == null) return;
+                clearInterval(regenPoll);
+                regenPoll = null;
+            }
+            // true = idle, false = something is running or pending, null =
+            // could not ask (keep waiting rather than guessing).
+            async function regenQueueIdle() {
+                try {
+                    const resp = await api.fetchApi("/queue");
+                    if (!resp.ok) return null;
+                    const q = await resp.json();
+                    const busy = (q?.queue_running?.length ?? 0)
+                        + (q?.queue_pending?.length ?? 0);
+                    return busy === 0;
+                } catch (err) { return null; }
+            }
+            // app.queuePrompt queues its request into an array and returns
+            // FALSE while another call is already draining that array -- the
+            // request is still submitted, but LATER, by that other call, with
+            // whatever `chunk_pick` holds at that moment (our finally has
+            // cleared it by then). So a false return does not mean "nothing
+            // was queued", and the widget value is only trustworthy while no
+            // other queue call is in flight. Wait for the drain to finish
+            // before setting the pick and queueing.
+            async function waitForQueueSlot(ms = 8000) {
+                const until = Date.now() + ms;
+                while (app.processingQueue === true) {
+                    if (Date.now() > until) return false;
+                    await new Promise((done) => setTimeout(done, 250));
+                }
+                return true;
+            }
+            // Which queue call owns `chunk_pick`. A step that is aborted
+            // while its call is in flight must not clear the widget a NEW
+            // cascade has just set.
+            let regenQueueToken = 0;
+            async function pollRegen(force) {
+                const r = regen;
+                if (!r) {
+                    disarmRegenPoll();
+                    return;
+                }
+                if (r.finishing || r.validating) {
+                    // Bookkeeping that never comes back (a wedged metadata
+                    // read, a refresh, a delete) would otherwise hold the
+                    // walk for ever: this is the same escape the queue call
+                    // gets.
+                    if (r.phaseAt && Date.now() - r.phaseAt > 120000) {
+                        abortRegen("the step's bookkeeping did not finish for "
+                            + regenProgressLabel(r) + " (a metadata read, a "
+                            + "refresh or a delete hung). The chunk is left as "
+                            + "it was.");
+                    }
+                    return;
+                }
+                // A queue call that never answers (a workspace switch that
+                // never settles, a request that hangs) must not freeze the
+                // walk with every ⟳ greyed: after a minute, say so.
+                if (r.queueing) {
+                    if (r.queueAt && Date.now() - r.queueAt > 60000) {
+                        abortRegen("the queue call for "
+                            + regenProgressLabel(r) + " did not answer in "
+                            + "time, so the step was abandoned. If a run does "
+                            + "start from it, its take is left on disk.");
+                    }
+                    return;
+                }
+                if (r.take) {           // validated and waiting to be placed
+                    void finishRegen();
+                    return;
+                }
+                if (!r.queuedAt) return;
+                // A halt/success event is a reason to look now; otherwise
+                // give the queue call and the first frames a moment.
+                if (!force && Date.now() - r.queuedAt < 6000) return;
+                const idle = await regenQueueIdle();
+                if (regen !== r) return;        // aborted meanwhile
+                if (idle !== true) return;      // still running or queued
+                if (r.take) {
+                    void finishRegen();
+                    return;
+                }
+                const what = regenProgressLabel(r);
+                if (r.rejected) {
+                    abortRegen("the run's take does not belong to " + what
+                        + ": " + r.rejected.why + ". It was left off the "
+                        + "timeline, so that chunk is unchanged.");
+                } else if (r.haltedAt) {
+                    abortRegen("the regeneration did not finish at " + what
+                        + (r.haltWhy || "") + ".");
+                } else if (r.sawEnd) {
+                    abortRegen("the run ended without a take this timeline "
+                        + "would accept for " + what + ", so it is unchanged"
+                        + (folderValue()
+                            ? " (its base_folder is \"" + folderValue()
+                              + "\"; a Result Preview must be wired for the "
+                              + "run to report a take)"
+                            : "")
+                        + (r.skipped.length
+                            ? "; it saved " + r.skipped.join(", ")
+                            : "") + ".");
+                } else {
+                    // The queue is idle and nothing was reported: either the
+                    // prompt never started, or its events were lost on a
+                    // reconnect. Either way the step is over, and a take that
+                    // WAS saved is on disk, unplaced.
+                    abortRegen("the step's run is over and no take was "
+                        + "reported for " + what + " (a saved take with no "
+                        + "Result Preview wired is left on disk, unplaced). "
+                        + "That chunk is unchanged.");
+                }
+            }
+            // A take the run reported is only OURS if it is this chunk's:
+            // matched on its saved audio anchor (and never a refine render,
+            // which writes no timeline audio at all). A candidate that fails
+            // is remembered for the message, not placed.
+            async function claimRegenTake() {
+                const r = regen;
+                if (!r || r.finishing || r.validating || r.take) return;
+                const clip = r.candidate;
+                if (!clip) return;
+                r.candidate = null;
+                r.validating = true;
+                r.phaseAt = Date.now();
+                try {
+                    const misfit = await regenMisfit(regenStep(r), clip);
+                    if (regen !== r || r.finishing || r.take) return;
+                    if (misfit) {
+                        r.rejected = { clip, why: misfit };
+                        return;
+                    }
+                    r.take = clip;
+                    void finishRegen();
+                } finally {
+                    r.validating = false;
+                    // finishRegen owns the phase clock from here on.
+                    if (!r.finishing) r.phaseAt = 0;
+                }
+            }
+            const onRegenExecuted = (e) => {
+                if (!regen) return;
+                const d = e?.detail?.output?.h3_result?.[0];
+                // Only a GENERATION reports a take for a chunk. The refine
+                // modes write "joint"/"usdu" and no timeline audio, so their
+                // payload must never be placed into a chunk's line.
+                if (!d?.clip || d.render) return;
+                if (!autoOwns(d.clip)) {
+                    // Kept for the message: a take saved outside this
+                    // timeline's folder is a wiring question, and it can only
+                    // be answered by printing the two names compared.
+                    regen.skipped.push(d.clip);
+                    return;
+                }
+                regen.candidate = d.clip;
+                void claimRegenTake();
+            };
+            const onRegenSuccess = () => {
+                if (!regen) return;
+                regen.sawEnd = true;
+                void pollRegen(true);
+            };
+            const onRegenHalt = (e) => {
+                // Recorded, not acted on directly: another queue entry's
+                // error must not abort ours, so the queue decides whether
+                // this step is really over.
+                if (!regen) return;
+                regen.sawEnd = true;
+                regen.haltedAt = Date.now();
+                const nodeErr = e?.detail?.node_id != null
+                    ? " (node " + e.detail.node_id + ")" : "";
+                regen.haltWhy = nodeErr + (e?.detail?.exception_message
+                    ? ": " + String(e.detail.exception_message).slice(0, 160)
+                    : "");
+                void pollRegen(true);
+            };
+            const onRegenQueueStatus = () => {
+                if (regen) void pollRegen();
+            };
+            const REGEN_EVENTS = [
+                ["executed", onRegenExecuted],
+                ["execution_success", onRegenSuccess],
+                ["execution_error", onRegenHalt],
+                ["execution_interrupted", onRegenHalt],
+                ["status", onRegenQueueStatus],
+            ];
+            for (const [ev, fn] of REGEN_EVENTS) api.addEventListener(ev, fn);
+            async function startRegen(clip, slot) {
+                if (!slot) {
+                    regenToast("this clip is not one of the plan's chunks: "
+                        + "only a chunk the plan placed can be regenerated "
+                        + "in place.", "warn");
+                    return;
+                }
+                const why = tlChunkRegenBlocker(slot, lastPlan, lastEntries);
+                if (why) {
+                    regenToast(why, "warn");
+                    return;
+                }
+                if (regen) {
+                    regenToast("a regeneration is already running ("
+                        + regenProgressLabel(regen) + "); wait for it to "
+                        + "finish, or click its ⟳ to stop after the run in "
+                        + "flight.", "warn");
+                    return;
+                }
+                if (!chunkPickWidget) {
+                    regenToast("this node has no chunk_pick widget (a "
+                        + "workflow created before it): reload the page so "
+                        + "the widgets are rebuilt from the node definition.",
+                        "warn");
+                    return;
+                }
+                if (typeof app.queuePrompt !== "function") {
+                    regenToast("this ComfyUI build exposes no queuePrompt to "
+                        + "queue a run from a node.", "warn");
+                    return;
+                }
+                if (autoOn) {
+                    // The loop reads the plan after every run and these takes
+                    // would not fill the slot it is watching: two writers,
+                    // one queue. A chunk already generating cannot be
+                    // interrupted from here either, so say so instead.
+                    if (autoRunId != null) {
+                        regenToast("the auto chunk plan is generating a "
+                            + "chunk right now; stop it first, then "
+                            + "regenerate.", "warn");
+                        return;
+                    }
+                    stopAuto("stopped so a chunk could be regenerated by "
+                        + "hand.");
+                }
+                // The walk needs the queue to itself, and a cancelled step
+                // does NOT stop its run (nothing here can dequeue it): a
+                // retry pressed while that run is still generating would put
+                // a second run of the same chunk in the queue, and whichever
+                // take arrived first would be claimed while the other was
+                // orphaned. So wait for the queue to be idle first.
+                const idle = await regenQueueIdle();
+                if (regen) return;      // pressed twice while we asked
+                if (idle === false) {
+                    regenToast("the queue is not idle (a run is generating or "
+                        + "waiting), so nothing was queued. Let it finish, or "
+                        + "clear the queue, then press ⟳ again.", "warn");
+                    return;
+                }
+                // Which runs this press means (see tlChunkRegenSteps): the
+                // chunk's own recipe, plus -- for a root -- the neighbours
+                // that were generated FROM it.
+                const steps = tlChunkRegenSteps(slot, lastPlan, lastEntries);
+                regen = {
+                    steps: steps.map((s, i) => ({
+                        slot: s,
+                        // The take occupying the slot NOW: the line to swap
+                        // and the file to delete. The clicked one is known;
+                        // a neighbour comes from the plan's anchor map.
+                        clip: i === 0 ? clip
+                            : (lastPlan?.clipAt?.get?.(s.raw_start) ?? null),
+                    })),
+                    at: 0, take: null, candidate: null, rejected: null,
+                    validating: false, finishing: false, queueing: false,
+                    pendingFinish: false, queuedAt: 0, queueAt: 0,
+                    phaseAt: 0, sawEnd: false, haltedAt: 0, haltWhy: "",
+                    skipped: [], stop: false,
+                };
+                if (!regen.steps[0].clip) {
+                    regen = null;
+                    regenToast("the plan has no take on " + regenLabel(slot)
+                        + " to replace.", "warn");
+                    return;
+                }
+                // Armed BEFORE the first queue call, so a queue call that
+                // never answers is covered by the watch's own timeout (the
+                // ⟳ is the only other way out of that one).
+                armRegenPoll();
+                void refresh();     // every ⟳ shows its place in the walk
+                regenToast(steps.length > 1
+                    ? "regenerating " + regenLabel(slot) + " and re-pinning "
+                      + (steps.length - 1) + " neighbour"
+                      + (steps.length > 2 ? "s" : "")
+                      + " to it: " + steps.length + " runs. The ⟳ of the "
+                      + "chunk running now counts them."
+                    : "regenerating " + regenLabel(slot) + " ...", "info");
+                await queueRegenStep();
+            }
 
             // Whether the sequence is a RING, said where it can be seen.
             // The fact still lives in ONE place, the `loop` line of the
@@ -4276,7 +5425,7 @@ app.registerExtension({
             header.append(quickBtn, fullBtn, stateChip, snapBtn, loopBtn,
                           seamBtn, zoomOutBtn, zoomInBtn,
                           fitBtn, addBtn, editBtn, exportBtn,
-                          chunkPlanBtn, runModeBtn);
+                          chunkPlanBtn, runModeBtn, usduBtn);
             // "next run" config bar: reserved space right below the
             // strip, ALWAYS visible -- states what the pin_specs output
             // will do (root generation vs extend/prepend) and carries
@@ -4363,7 +5512,8 @@ app.registerExtension({
             // over the node's real pins. Anything genuinely wired is
             // skipped, so driving the mode from a graph still works.
             dropWidgetSockets(node, ["pin_state", "sequence", "auto_add",
-                                     "snap_cuts_to_grid", "upscaling", "audio_track"]);
+                                     "snap_cuts_to_grid", "upscaling", "audio_track",
+                                     "usdu", "chunk_pick"]);
             // Editing the keyword re-renders the clip row, so the restore
             // button's enabled look tracks it instead of going stale.
             const rgWidget = node.widgets?.find(
@@ -4520,7 +5670,7 @@ app.registerExtension({
             // unarmed, and clicking it would then CLEAR the pin it was
             // preserving.
             function shownPin() {
-                return upscaleMode() ? null : pinState();
+                return (upscaleMode() || usduMode()) ? null : pinState();
             }
             // The pin MODE (guided re-renders the window as cond
             // rows; masked preserves it in the target latent) is
@@ -5437,7 +6587,10 @@ app.registerExtension({
             // hole the bridge take later fills without moving anything
             // else, and the reason the two roots visibly do NOT run on
             // from each other; the next BRIDGE take replaces the first
-            // hole on the strip, which is exactly its length.
+            // hole on the strip, which is exactly its length. Every other
+            // role -- the CLOSING EXTEND above all -- simply appends at
+            // the end: it has no right neighbour, so there is no hole to
+            // keep open, and its clip continues the last root's tail.
             function addClipToSequence(v) {
                 const text = String(seqWidget.value || "").trimEnd();
                 const p = chunkPlanMode() ? lastPlan : null;
@@ -5452,6 +6605,9 @@ app.registerExtension({
                         return;
                     }
                 }
+                // the hole belongs to a root, and only a root: role "end"
+                // (and no role at all, plan off) falls through to the
+                // plain append below
                 const gap = p?.next?.role === "root" && text && p.filled.size
                     ? p.gap : 0;
                 const tail = gap > 0 ? "~ " + gap + "\n" + v : v;
@@ -7128,7 +8284,7 @@ app.registerExtension({
                             () => {});
                         g.style.color = PAL.sub;
                         g.style.cursor = "default";
-                    } else if (side.gen && !upscaleMode()) {
+                    } else if (side.gen && !upscaleMode() && !usduMode()) {
                         // pin the seam's clip so the NEXT RUN creates
                         // the take for this side; when that pin is
                         // ALREADY active the item wears the pin purple
@@ -7167,7 +8323,7 @@ app.registerExtension({
                     // ... and a section left empty by that must say so,
                     // or it renders as a bare heading
                     if (!side.items.length
-                            && !(side.gen && !upscaleMode())) {
+                            && !(side.gen && !upscaleMode() && !usduMode())) {
                         const n = document.createElement("div");
                         n.textContent = "none found";
                         n.style.color = PAL.sub;
@@ -7186,7 +8342,9 @@ app.registerExtension({
                 // place: it arms the purple preview of exactly where the
                 // plan's NEXT chunk lands -- the next root past the last
                 // one placed, with the bridge hole kept visibly between,
-                // or the first unfilled hole once every root is down.
+                // or the first unfilled hole once every root is down, or
+                // the closing extend right after the last root's clip
+                // when the soundtrack ends inside the final bridge.
                 // Sticky like a pin: armed once, it follows the plan
                 // across adds until it is clicked off or the plan is.
                 if (chunkPlanMode()) {
@@ -7195,10 +8353,24 @@ app.registerExtension({
                         const what = p.next.role === "root"
                             ? "root chunk " + p.next.index + " ("
                               + p.next.frames + " frames)"
-                            : "bridge chunk " + p.next.index + ", into "
-                              + "the hole between chunks "
-                              + (p.next.index - 1) + " and "
-                              + (p.next.index + 1);
+                            : p.next.role === "end"
+                                ? "closing extend chunk " + p.next.index
+                                  + " (" + p.next.frames + " frames, "
+                                  + p.next.kept + " delivered)"
+                                : "bridge chunk " + p.next.index
+                                  + ", into the hole between chunks "
+                                  + (p.next.index - 1) + " and "
+                                  + (p.next.index + 1);
+                        // The one-sentence why, only for the closing
+                        // extend: the item's own label has to stay short
+                        // enough for the popup, so the reason rides in
+                        // the tooltip instead.
+                        const why = p.next.role === "end"
+                            ? " The soundtrack ends inside the final "
+                              + "bridge, so the plan closes on this even "
+                              + "chunk: a single-pin extend of the last "
+                              + "root's tail, with no right neighbour."
+                            : "";
                         const g = item(pop,
                             planPreview
                                 ? "✓ next chunk — chunk "
@@ -7210,7 +8382,8 @@ app.registerExtension({
                                   + "clear"
                                 : "show in purple exactly where chunk "
                                   + p.next.index + " (" + what + ") will "
-                                  + "be generated next. Run generates it.",
+                                  + "be generated next. Run generates it."
+                                  + why,
                             () => {
                                 planPreview = !planPreview;
                                 void refresh();
@@ -7243,7 +8416,7 @@ app.registerExtension({
                 const endL = entries[n - 1], endR = entries[0];
                 const atEnd = n > 0 && (i === 0 || i === n)
                     && endL.gap == null && endR.gap == null;
-                if (atEnd && !upscaleMode() && !chunkPlanMode()
+                if (atEnd && !upscaleMode() && !usduMode() && !chunkPlanMode()
                         && tlPinGrade(endL)
                         && tlPinGrade(endR)) {
                     const cur = pinState();
@@ -7862,7 +9035,7 @@ app.registerExtension({
                 // other owner of a hole like this: it fills it itself,
                 // once its two root chunks are placed.
                 const canBridge = !ends && !holes && !noMctx
-                    && !upscaleMode() && !chunkPlanMode();
+                    && !upscaleMode() && !usduMode() && !chunkPlanMode();
                 const cur0 = shownPin();
                 const isThis = canBridge && cur0?.role === "bridge"
                     && cur0.source === left.clip
@@ -7885,6 +9058,11 @@ app.registerExtension({
                     ? "upscaling is on, so the next Run refines "
                       + "this timeline rather than generating anything. "
                       + "Switch to generation to bridge this space."
+                    : usduMode()
+                    ? "the USDU mode is on, so the next Run refines "
+                      + "this timeline with Ultimate SD Upscale rather than "
+                      + "generating anything. Switch to generation to "
+                      + "bridge this space."
                     : ends
                     ? "A bridge needs a clip on BOTH sides -- this space "
                       + "is at the end of the timeline"
@@ -8296,13 +9474,154 @@ app.registerExtension({
                         alignItems: "center",
                     });
                     name.style.flex = "1";
+                    // The chunk's own controls, STACKED under the ✕: the
+                    // regenerate glyph sits directly below the remove one,
+                    // which is both the order they are used in and the only
+                    // arrangement that fits -- a chunk block can be a few
+                    // tens of pixels wide, and the two glyphs are all that
+                    // still fit side by side.
+                    const ctls = document.createElement("div");
+                    Object.assign(ctls.style, {
+                        display: "flex", flexDirection: "column",
+                        gap: "2px", alignItems: "center", flexShrink: "0",
+                    });
                     const closeBtn = mini("✕",
                         "Remove from the sequence",
                         () => removeEntry(i));
                     closeBtn.style.font = "9px/13px sans-serif";
                     closeBtn.style.marginRight = "2px";
                     closeBtn.style.marginTop = "-1px";
-                    topRow.append(name, closeBtn);
+                    ctls.append(closeBtn);
+                    if (chunkPlanMode()) {
+                        // Which chunk this block IS, and where it sits in a
+                        // regeneration that is running: a plan slot joined
+                        // through the take's saved audio anchor, not through
+                        // position. Called from a BLOCK, inside the strip's
+                        // own render -- three of its four states are derived
+                        // from the cascade, so it repaints itself as the walk
+                        // moves instead of relying on a toast.
+                        const slot = tlChunkSlotFor(e.clip, lastPlan);
+                        const why = tlChunkRegenBlocker(slot, lastPlan,
+                                                        entries);
+                        const at = regen && slot
+                            ? regen.steps.findIndex(
+                                (s) => s.slot.raw_start === slot.raw_start)
+                            : -1;
+                        const n = regen?.steps?.length ?? 0;
+                        const active = at >= 0 && at === regen.at;
+                        const pending = at >= 0 && at > regen.at;
+                        const done = at >= 0 && at < regen.at;
+                        const canStop = active && !regen.stop;
+                        // The walk's own counter, on the chunk generating now.
+                        const label = active ? (regen.at + 1) + "/" + n
+                            : pending ? "…" : done ? "✓" : "⟳";
+                        const blocker = why || (regen && !active);
+                        const tip = active
+                            ? "regenerating " + regenLabel(slot) + " now -- "
+                              + "step " + (regen.at + 1) + " of " + n
+                              + " of this regeneration."
+                              + (canStop
+                                  ? "\nClick to stop after this run: the "
+                                    + "steps after it are left as they are, "
+                                    + "so a join there may not be re-pinned."
+                                  : "\nStopping after this run -- click "
+                                    + "again to cancel the rest now (this "
+                                    + "take is then left on disk, unplaced).")
+                            : pending
+                                ? "queued: " + regenLabel(slot) + " is re-run "
+                                  + "pinned to the take this regeneration is "
+                                  + "placing (step " + (regen.at + 1) + " of "
+                                  + n + " now)."
+                                : done
+                                    ? regenLabel(slot) + " was re-pinned to "
+                                      + "this regeneration's new take."
+                                    : (slot?.role === "root"
+                                        ? "Regenerate " + regenLabel(slot)
+                                          + " fresh from the reference and "
+                                          + "the prompt, then re-pin the "
+                                          + "bridge(s) that were generated "
+                                          + "from it: 2-3 runs, so its joins "
+                                          + "stay exact. Nothing else in the "
+                                          + "plan moves."
+                                        : slot?.role === "end"
+                                            ? "Regenerate " + regenLabel(slot)
+                                              + ": one masked extend of the "
+                                              + "last root's tail, the "
+                                              + "single-pin run the plan "
+                                              + "closes on. One run; no other "
+                                              + "chunk is touched."
+                                            : slot
+                                                ? "Regenerate " + regenLabel(slot)
+                                                  + ": one pass pinned by the "
+                                                  + "two roots around it -- "
+                                                  + "motion context from "
+                                                  + "chunks " + (slot.index - 1)
+                                                  + " and "
+                                                  + (slot.index + 1)
+                                                  + ". One run; neither root "
+                                                  + "is touched."
+                                                : "Regenerate this chunk.")
+                                      + (why ? "\n" + why : "");
+                        // Built by hand, not by mini(): the cascade's states
+                        // wear their own fills, and mini()'s hover would
+                        // paint over them.
+                        const running = active || pending || done;
+                        const baseBg = active ? TL_ROLE.extend.bg
+                            : pending ? "rgba(96,60,160,0.35)"
+                            : done ? "rgba(30,110,50,0.55)" : "none";
+                        const hoverBg = active ? "rgba(120,80,190,0.95)"
+                            : running ? baseBg : "rgba(127,127,127,0.3)";
+                        const reBtn = document.createElement("button");
+                        reBtn.textContent = label;
+                        reBtn.title = tip;
+                        Object.assign(reBtn.style, {
+                            background: baseBg, border: "none",
+                            color: running ? "#fff" : "inherit",
+                            opacity: running || !blocker ? "1" : "0.35",
+                            cursor: canStop || !blocker ? "pointer" : "default",
+                            borderRadius: "3px", padding: "0 2px",
+                            whiteSpace: "nowrap",
+                            font: (running ? "9px" : "10px")
+                                  + "/13px sans-serif",
+                            marginTop: "-1px",
+                        });
+                        reBtn.addEventListener("mouseenter", () => {
+                            reBtn.style.background = hoverBg;
+                        });
+                        reBtn.addEventListener("mouseleave", () => {
+                            reBtn.style.background = baseBg;
+                        });
+                        reBtn.addEventListener("click", (ev) => {
+                            ev.stopPropagation();
+                            if (regen) {
+                                if (!active) return;
+                                if (!regen.stop) {
+                                    // The run in flight cannot be interrupted
+                                    // from here -- stop AFTER it, the auto
+                                    // plan's rule.
+                                    regen.stop = true;
+                                    void refresh();
+                                    regenToast("stopping after step "
+                                        + (regen.at + 1) + " of " + n + " ("
+                                        + regenLabel(slot) + ").", "warn");
+                                    return;
+                                }
+                                // Already stopping: cancel outright. This is
+                                // the way out of any state where the walk
+                                // cannot move on (a lost event, a run that
+                                // never reported); any take the run has
+                                // already saved stays on disk.
+                                abortRegen("cancelled the regeneration at "
+                                    + regenProgressLabel(regen) + ". A take "
+                                    + "it had already generated stays on "
+                                    + "disk.");
+                                return;
+                            }
+                            if (!blocker) void startRegen(e.clip, slot);
+                        });
+                        ctls.append(reBtn);
+                    }
+                    topRow.append(name, ctls);
                     block.append(topRow, subRow);
                     block.addEventListener("click",
                         () => {
@@ -8539,6 +9858,8 @@ app.registerExtension({
                 // a button showing the mode it was left on is worse than
                 // no button
                 paintRunMode();
+                // ...and the USDU mode's fill, for the same reason.
+                paintUsdu();
                 // Can this sequence loop at all? Only when something
                 // closes the ring: its last clip leads back into its
                 // first, or the take that will do so is armed (the pin
@@ -8783,6 +10104,28 @@ app.registerExtension({
                     border: "1px solid transparent",
                     boxSizing: "border-box", maxWidth: "100%",
                 });
+                if (usduMode()) {
+                    // Same claim as upscale mode, different method: the row
+                    // says what a Run does, and in this mode it does not
+                    // generate at all. The duration box is left off for the
+                    // same reason: `length` feeds the generation branch,
+                    // which this mode switches off.
+                    value.textContent = "USDU โ€” refine and render the full sequence";
+                    value.style.background = TL_USDU_BG;
+                    value.style.color = "#fff";
+                    value.style.borderColor = "transparent";
+                    value.style.flexShrink = "1";
+                    value.style.minWidth = "0";
+                    value.title =
+                        "the USDU mode is on, so a Run refines this whole "
+                        + "timeline with Ultimate SD Upscale in temporal "
+                        + "windows and renders the full sequence instead of "
+                        + "generating a new take. Any pin is kept exactly as "
+                        + "it is and comes back when you switch to "
+                        + "generation.";
+                    frame.append(value);
+                    return;
+                }
                 if (upscaleMode()) {
                     // The row states what a Run does, and in this mode a
                     // Run does not generate at all -- so it says so
@@ -8811,24 +10154,65 @@ app.registerExtension({
                     // The plan IS the pin in this mode: the row says
                     // which chunk the next Run generates, in the pin's
                     // own purple. The duration box stays -- here it is
-                    // the CHUNK length every slot of the plan is cut to,
-                    // not one take's length.
+                    // the CHUNK length every slot of the plan is cut to
+                    // (the closing extend is the one exception: its
+                    // length is computed from the audio it still has to
+                    // cover), not one take's length.
                     const p = lastPlan;
+                    if (regen) {
+                        // A regeneration owns the queue while it walks:
+                        // the ⟳ counters sit on the chunks themselves, and
+                        // this row is where the whole walk is readable
+                        // without hunting for the chunk generating now.
+                        const n = regen.steps.length;
+                        value.textContent = "⟳ regenerating "
+                            + (n > 1 ? (regen.at + 1) + "/" + n + " · " : "")
+                            + regenLabel(regenStep(regen)?.slot);
+                        value.title = "the ⟳ walk, in order:\n"
+                            + regen.steps.map((s, k) => (k < regen.at
+                                ? "✓ " : k === regen.at ? "▸ " : "· ")
+                                + (k + 1) + ". " + regenLabel(s.slot) + " ("
+                                + (s.slot.role === "root"
+                                    ? "fresh, then its joins re-pinned"
+                                    : "pinned by the chunks on both sides")
+                                + ")").join("\n")
+                            + "\n\nClick the ⟳ that is counting to stop "
+                            + "after the run in flight.";
+                        value.style.background = TL_ROLE.extend.bg;
+                        value.style.color = "#fff";
+                        value.style.borderColor = "transparent";
+                        value.style.flexShrink = "1";
+                        value.style.minWidth = "0";
+                        frame.append(value);
+                        return;
+                    }
                     if (p?.next) {
                         value.textContent = p.next.role === "root"
                             ? "chunk plan — next: root chunk "
                               + p.next.index + " (" + p.next.frames
                               + " frames)"
-                            : "chunk plan — next: bridge chunk "
-                              + p.next.index + " into the hole between "
-                              + "chunks " + (p.next.index - 1) + " and "
-                              + (p.next.index + 1);
+                            : p.next.role === "end"
+                                ? "chunk plan — next: closing extend "
+                                  + "chunk " + p.next.index + " ("
+                                  + p.next.kept + " frames delivered)"
+                                : "chunk plan — next: bridge chunk "
+                                  + p.next.index + " into the hole between "
+                                  + "chunks " + (p.next.index - 1) + " and "
+                                  + (p.next.index + 1);
                         value.title = (p.done ?? 0) + " of "
                             + (p.total ?? 0) + " chunks placed. The odd "
                             + "chunks are generated first as independent "
                             + "roots, then the even chunks bridge the "
                             + "gaps, so every frame is sampled exactly "
-                            + "once. "
+                            + "once."
+                            + (p.next.role === "end"
+                                ? " The soundtrack ends inside the final "
+                                  + "bridge, so the plan closes on this "
+                                  + "even chunk instead of starting one "
+                                  + "more root over silence: a single-pin "
+                                  + "extend of the last root's tail, with "
+                                  + "no right neighbour. "
+                                : " ")
                             + (planPreview
                                 ? "The purple marks where this chunk "
                                   + "lands."
@@ -9160,7 +10544,7 @@ app.registerExtension({
                     // Under the chunk plan they are NOT hidden: the user
                     // asked for them greyed out, so the mode reads as a
                     // hand-over rather than as a missing feature.
-                    ...(upscaleMode() ? [] : chunkPlanMode() ? [
+                    ...(upscaleMode() || usduMode() ? [] : chunkPlanMode() ? [
                         mkDeadToggle("prepend clip"),
                         mkDeadToggle("extend clip"),
                     ] : [
@@ -9363,6 +10747,27 @@ app.registerExtension({
                 try {
                     if (autoOn) stopAuto("the workflow was loaded.");
                 } catch (err) { /* not yet */ }
+                // A ⟳ walk is the same kind of thing: it was started against
+                // the sequence, plan and folder that are being REPLACED, so
+                // its next step must not be queued for the loaded graph (and
+                // its counters must not keep every ⟳ greyed on a plan it can
+                // no longer resolve).
+                try {
+                    if (regen) {
+                        regen = null;
+                        disarmRegenPoll();
+                        regenToast("the workflow was loaded: the regeneration "
+                            + "in flight was dropped. A take it had already "
+                            + "generated stays on disk.", "warn");
+                    }
+                } catch (err) { /* not yet */ }
+                // `chunk_pick` is a ONE-SHOT instruction: it is set, the
+                // prompt is queued with it, and it is cleared again. A crash
+                // between those two moments (or a save taken exactly there)
+                // would otherwise leave a workflow whose every Run
+                // regenerates the same chunk forever, so a load always
+                // starts from "generate the plan's next chunk".
+                if (chunkPickWidget) chunkPickWidget.value = "";
                 // a graph saved while this widget was the run_mode combo
                 // restores "generation"/"upscale"; as a BOOLEAN input
                 // the server would read either string as true
@@ -9419,6 +10824,11 @@ app.registerExtension({
                         o.type = "BOOLEAN";
                     }
                 }
+                // ...and the USDU mode's own BOOLEAN, appended last. Older
+                // saves predate it; adding it at the end shifts no links.
+                if (node.outputs && !node.outputs.some(o => o.name === "usdu")) {
+                    node.addOutput("usdu", "BOOLEAN");
+                }
                 void refresh();
                 return r;
             };
@@ -9439,6 +10849,13 @@ app.registerExtension({
                 for (const [ev, fn] of AUTO_EVENTS) {
                     api.removeEventListener(ev, fn);
                 }
+                // ...and the one-shot regeneration's, for the same reason:
+                // its take would arrive with no node to place it in.
+                for (const [ev, fn] of REGEN_EVENTS) {
+                    api.removeEventListener(ev, fn);
+                }
+                regen = null;
+                disarmRegenPoll();
                 dropProgress();
                 for (const v of vids) {
                     v.pause();
@@ -9702,8 +11119,14 @@ app.registerExtension({
                     allPickerClips = allPickerClips.filter(
                         (c) => c !== clip);
                     populatePicker();
-                    const idx = lastEntries.findIndex(
-                        (e) => e.clip === clip);
+                    // Find the line in the CURRENT text, never in
+                    // `lastEntries`: that array lags an edit by the textarea's
+                    // debounce plus a whole refresh, and its index would then
+                    // splice out a DIFFERENT clip -- from a timeline nobody is
+                    // even looking at. The clip's own line is the only thing
+                    // this may remove.
+                    const idx = tlParseSequence(seqWidget.value)
+                        .findIndex((e) => e.clip === clip);
                     if (idx >= 0) removeEntry(idx);
                 },
             });

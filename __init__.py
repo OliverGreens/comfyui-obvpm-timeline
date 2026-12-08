@@ -14,11 +14,13 @@ one pack, so saved workflows keep loading.
 from .nodes_assemble import H3Assemble, H3Timeline
 from .nodes_budget import H3VramHeadroom
 from .nodes_encode import H3MCtxFromFrames
+from .nodes_gate import H3RefineModeGate
 from .nodes_joint import (H3ContextWindows, H3JointAudioMask,
                           H3JointConditioning, H3JointLatent)
 from .nodes_load import H3LoadMCtx, H3LoadVideoWithMCtx
 from .nodes_render import H3JointRender
 from .nodes_result import H3ResultPreview
+from .nodes_usdu import H3USDUJointRefine
 from .nodes_pins import (
     H3MCtxApplyPins,
     H3MCtxPinSpec,
@@ -54,6 +56,8 @@ NODE_CLASS_MAPPINGS = {
     "H3ContextWindows": H3ContextWindows,
     "H3VramHeadroom": H3VramHeadroom,
     "H3JointRender": H3JointRender,
+    "H3USDUJointRefine": H3USDUJointRefine,
+    "H3RefineModeGate": H3RefineModeGate,
     "H3Assemble": H3Assemble,
     "H3Timeline": H3Timeline,
     "H3ResultPreview": H3ResultPreview,
@@ -75,6 +79,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ContextWindows": "H3 Context Windowing",
     "H3VramHeadroom": "H3 VRAM Headroom",
     "H3JointRender": "H3 Joint VAE Decode and Save",
+    "H3USDUJointRefine": "H3 USDU Joint Refine",
+    "H3RefineModeGate": "H3 Refine Mode Gate",
     "H3Assemble": "H3 MCtx Assemble",
     "H3Timeline": "H3 MCtx Timeline",
     "H3ResultPreview": "H3 MCtx Result Preview",
@@ -93,5 +99,17 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 }
 for _key in NODE_CLASS_MAPPINGS:
     NODE_DISPLAY_NAME_MAPPINGS.setdefault(_key, "%s %s" % (_key, _SUFFIX))
+
+# The USDU mode's pixel upscaler (RTX Video Super Resolution) is an optional
+# runtime dependency: probe once at startup so a missing `nvidia-vfx` is in
+# the console BEFORE a run fails on it. node registration does not depend on
+# it, and `upscale_by = 1` needs no VSR at all.
+try:
+    from .rtx_vsr import startup_warning as _rtx_startup_warning
+    _rtx_startup_warning()
+except Exception:  # a probe must never take the pack down
+    import logging as _logging
+    _logging.getLogger("obvpm.h3").debug(
+        "obvpm.h3: rtx_vsr startup probe skipped", exc_info=True)
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

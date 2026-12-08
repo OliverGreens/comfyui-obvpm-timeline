@@ -1,16 +1,25 @@
 [project]
 name = "comfyui-obvpm-timeline"
-description = "A timeline for MiniMax H3 video: generate a clip, then extend it, prepend to it or bridge between clips seamlessly from their saved latents. The Timeline node is a mini video editor to arrange, cut and preview them, make seamless loops, and upscale the whole sequence in one pass. Companion to comfyui-obvpm."
+description = "A timeline for MiniMax H3 video: generate a clip, then extend it, prepend to it or bridge between clips seamlessly from their saved latents. The Timeline node is a mini video editor to arrange, cut and preview them, make seamless loops, and upscale the whole sequence in one pass -- either as a joint latent refine or, as a second method, with Ultimate SD Upscale's tile V2V in temporal windows. Companion to comfyui-obvpm."
 version = "0.1.0"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.9"
 
-# Deliberately empty: every third-party import in this pack (torch,
-# torchaudio, numpy, safetensors, av) is already in ComfyUI's own
-# requirements.txt. Listing them again would let this pack's pins
-# contradict core's on someone else's install.
+# Deliberately empty: every third-party import this pack needs for
+# generation and the joint refine (torch, torchaudio, numpy, safetensors,
+# av) is already in ComfyUI's own requirements.txt. Listing them again
+# would let this pack's pins contradict core's on someone else's install.
+#
+# The USDU mode's pixel upscaler (RTX Video Super Resolution) is the one
+# optional exception: it is NVIDIA's closed-source `nvidia-vfx` runtime,
+# needed only when the USDU node runs with upscale_by > 1. It is declared
+# as an extra rather than a dependency so generation and the joint refine
+# install unchanged (and without a large NVIDIA SDK on non-RTX machines).
 dependencies = []
+
+[project.optional-dependencies]
+rtx = ["nvidia-vfx"]
 
 [project.urls]
 Repository = "https://github.com/chanon/comfyui-obvpm-timeline"

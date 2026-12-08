@@ -283,28 +283,46 @@ export). The node itself:
 | `crossfade_frames` | INT | fade length; **0 means the whole overlap**, which is the right answer — see the guide (default **0**) |
 | `audio_declick` | BOOLEAN | 5 ms taper each side of joins no crossfade covers (default **off**) |
 | `duration_seconds` | FLOAT | how long the next generation should be; the `length` output converts and snaps it |
-| `upscaling` | BOOLEAN (toolbar) | which half of the workflow a Run is for: off generates the next take, on refines the whole timeline and renders the full sequence. Driven by the **upscale** toggle on the strip toolbar past **export**, not from the setup widgets |
+| `upscaling` | BOOLEAN (toolbar) | which half of the workflow a Run is for: off generates the next take, on refines the whole timeline and renders the full sequence. True in **both** refine modes (joint refine and USDU). Driven by the **upscale** toggle on the strip toolbar past **export**, not from the setup widgets |
+| `usdu` | BOOLEAN (toolbar) | which refine mode a Run is for: true only while the **USDU** toggle beside **upscale** is selected. Drives **H3 Refine Mode Gate** on the two refine branches. The three toolbar modes — chunk plan, upscale, USDU — are a radio: selecting one clears the other two |
+| `chunk_pick` | STRING | which chunk a Run **regenerates** instead of generating the plan's next one: the chunk's raw audio start plus a nonce (`"153@1729"`), or empty for the normal behaviour. Written by the ⟳ under a chunk's ✕ on the strip — never by hand, and cleared again as soon as the prompt is queued. A press of the ⟳ writes it once per Run, so an odd chunk's regeneration is 2–3 Runs in a row (itself, then the bridges generated from it). Only read while **chunk plan** is on and no refine mode is selected; a stale value is ignored rather than failing the run |
 
 Outputs: `pin_specs`, `length`, `sequence`, `upscaling`, `chunk_audio` (AUDIO),
-`root_generation` (BOOLEAN), `plan_status` (STRING).
+`root_generation` (BOOLEAN), `plan_status` (STRING), `usdu` (BOOLEAN).
 `chunk_audio` supplies the upcoming generation's custom waveform, including
 pin overlaps, to an ASR node upstream of the video prompt. It is `None`
-without a custom track or in upscale mode. `root_generation` is **true** when
-the run about to happen is a root (an odd chunk — or no chunk is planned,
-which is an ordinary root-like take) and **false** when it is a bridge (an
-even chunk), so prompts can branch on the role with no math; `plan_status`
-describes the plan in one line.
+without a custom track or in either refine mode. `root_generation` is **true**
+when the run about to happen is a root (an odd chunk — or no chunk is planned,
+which is an ordinary root-like take) and **false** when it is an even chunk:
+a bridge, or the one-pin **closing extend** that can end a plan whose
+soundtrack runs out inside the last bridge, so prompts can branch on the role
+with no math; `plan_status`
+describes the plan in one line. `usdu` says which refine mode a refine Run
+runs in; the legacy `upscaling` output stays true in both so old gates keep
+working.
 
-**Switching branches.** A workflow that can both generate a take and
-refine the timeline holds two branches that must never run together.
-Put a **Mute If** gate (comfyui-obvpm) on the last wire before each
-branch's own work begins and drive both from `upscaling`: the
-generation branch's gate on `length` → MiniMax H3 Reference to Video,
-muted when `upscaling` is true; the refine branch's gate on `sequence`
-→ H3 Join Latents, muted when it is false (core's **Not** node inverts
-the wire). Everything downstream of a muted gate is skipped, save nodes
-and previews included, so one switch on the strip decides and the
-branches cannot disagree.
+**Switching branches.** A workflow that can generate a take and refine the
+timeline holds three branches that must never run together: generation, the
+joint latent refine, and the USDU refine. Two different mechanisms gate them,
+and both cut in opposite directions — a **lazy** input prunes what is
+*upstream*, an `ExecutionBlocker` prunes what is *downstream*, and a branch
+needs both.
+
+- **Generation** is switched by the pack's **Mute If** (comfyui-obvpm) on
+  `length` → MiniMax H3 Reference to Video, muted when `upscaling` is true.
+  `upscaling` is true in *both* refine modes, so generation is off either way.
+- **The two refine branches** are switched by **H3 Refine Mode Gate**: one
+  gate per branch, both fed the Timeline's `upscaling` and `usdu` outputs.
+  Put the refine gate on the branch's first wire (`H3 Join Latents`
+  → sampler's `latent_image`) and the USDU gate on the USDU node's
+  `latent`; then in USDU mode the sampler (and its H3 Context Windowing)
+  is pruned, and in upscale mode the USDU node is. No Not/Or logic is
+  needed, and a closed gate never even evaluates what feeds it.
+
+Everything downstream of a closed gate is skipped — save nodes, decoders and
+previews included — so exactly one branch can write, and the strip's mode
+decides which. The included USDU workflow wires this out of the box: see
+[The USDU branch](#the-usdu-branch).
 
 The seam settings above are **defaults, not decisions** — any single join can
 override them from its own seam dialog, and those overrides ride in the
@@ -688,3 +706,134 @@ run-in before it and the lookahead after it, reproduces the
 whole-latent decode (the run-in's 17 frames are dropped). Without an
 ffmpeg binary the frames are gathered for the in-process encoder
 instead, and a warning says what that costs.
+
+## The USDU branch
+
+The second upscale method is a **pixel-space** pass instead of a latent
+one. It does not replace the joint refine — both exist, and the strip's
+radio decides which a Run uses:
+
+```
+H3Timeline.usdu ─────────────────────────────────────────────┐
+H3Timeline.upscaling ────────────────────────────────────────┤
+                                                             ▼
+generation gate (Mute If on upscaling)                  H3 Refine Mode Gate (refine)
+  └─ length → Reference to Video                            └─ Audio Mask latent → sampler
+H3 Join Latents ─┬─ latent → gate (usdu) → H3 USDU Joint Refine ◄─ per-clip .cond
+                 ├─ layout → H3 USDU Joint Refine
+                 └─ (joint refine chain, untouched)
+H3 USDU Joint Refine → MP4 + .mctx + .cond
+```
+
+In USDU mode the joint refine's sampler (and H3 Context Windowing) is
+pruned by its gate, so the latent upscaler chain is not even run: the
+node takes the **base-resolution** joint latent from H3 Join Latents and
+upscales the frames itself. `upscale_by = 1` is the "already upscaled"
+case and skips the pixel upscaler.
+
+## H3 Refine Mode Gate
+
+A one-wire, lazy branch switch fed by the Timeline's two mode booleans.
+Wire `upscaling` and `usdu` from H3 MCtx Timeline, pick the branch this
+gate switches, and put the gate on that branch's first wire.
+
+| Input | Type | Notes |
+|---|---|---|
+| `upscaling` | BOOLEAN | from the Timeline's `upscaling` output: true in both refine modes |
+| `usdu` | BOOLEAN | from the Timeline's `usdu` output: true only in USDU mode |
+| `branch` | COMBO (`refine` / `usdu`) | which refine branch this gate opens |
+| `value` | ANY (optional, lazy) | the value it passes through |
+
+Output: `value`, untouched when this gate's branch is the active one;
+otherwise a block, and everything downstream is skipped. The value input
+is **lazy**, so a closed gate never evaluates what feeds it — that is
+what prunes the sampler's model patch and the whole upscaler chain rather
+than merely quieting them. USDU wins a disagreement (both booleans true)
+so a hand-edited graph runs the newer mode, matching the Timeline.
+
+## H3 USDU Joint Refine
+
+The USDU upscale mode's render: it refines the timeline in **temporal
+windows** through the vendored Ultimate SD Upscale tile-V2V engine (the
+"No Upscale + Guider" node, `obvpm_usdu/`), each window under the
+conditioning of the clip that owns it, and writes one MP4 with its
+sidecar and `.cond`. It replaces `H3 Joint VAE Decode and Save` in the
+USDU branch and is an output node.
+
+| Input | Type | Notes |
+|---|---|---|
+| `latent` | LATENT | the **base-resolution** joint AV latent from H3 Join Latents; its audio is carried through |
+| `layout` | JOINT | from H3 Join Latents: the window schedule, each window's owning clip, a looping cut's crop, and the `.cond` lookup |
+| `model` | MODEL | the optimized H3 model with `MiniMaxH3SigmaShift` and **without** H3 Context Windowing |
+| `vae` / `audio_vae` | VAE | H3 video and audio VAEs (the tile engine encodes/decodes tiles with the video VAE) |
+| `sampler` / `sigmas` | SAMPLER / SIGMAS | `KSamplerSelect` and `BasicScheduler`; the scheduler's denoise is the refine strength |
+| `seed` | INT | one seed used for every window |
+| `upscale_by` | FLOAT | target = timeline resolution × this (default 2). Above 1 the frames go through RTX Video Super Resolution; 1 = no upscale; below 1 = Lanczos downscale |
+| `quality` | COMBO | RTX VSR quality: `LOW` / `MEDIUM` (default) / `HIGH` / `ULTRA` |
+| `window_seconds` | FLOAT | picture one USDU window covers (default 5). **The VRAM and system-RAM knob**, exactly like H3 Context Windowing's — snapped to H3's 5j+2 step grid (5 s = 124 frames) and caps both one tile's activations and a window's frame buffers |
+| `overlap_seconds` | FLOAT | motion context: how much of the previous window's already-refined frames each window starts from (default 1.25 s). These frames are pinned as sampling context, not re-diffused, so the model continues the real motion instead of re-inventing it |
+| `tile_width` / `tile_height` | INT | spatial tile, multiples of 32 (default 1280 × 736) |
+| `mask_blur` / `tile_padding` | INT | tile feather and padding |
+| `mode_type` | COMBO | tile order: `Linear` / `Chess` (default) |
+| `seam_fix_mode` and friends | — | Ultimate SD Upscale's tile-seam fix pass (default `None`) |
+| `tile_overlap_mode` | COMBO | `Ignore` / `Reprocess` (default) / `Context Only` overlap |
+| `tiled_decode` / `batch_size` | BOOLEAN / INT | tiled VAE decode; the H3 tile path implements the single-tile branch, so keep `batch_size` 1 |
+| `base_folder` / `filename_prefix` / `crf` | STRING / STRING / INT | output location and H.264 quality |
+| `crossfade_seconds` | FLOAT | how long the two windows' renderings are blended at a seam (default 0.25 s). Keep it **short**: blending two independent renderings for seconds reads as a double image — the old mouth showing through the new one. Overlap beyond this is delivered from the window that rendered it first; 0 = a hard cut. Declared **last** so workflows and restored browser drafts saved before it existed still map their widget values correctly |
+| `free_memory_before` | BOOLEAN | unload cached models before the pass (default on) so their **system RAM** is available to the window buffers. A generation branch leaves the text encoder resident; at 2× that is the difference between fitting and an allocator OOM. ComfyUI reloads what it needs on demand |
+| `conditioning` | CONDITIONING (optional) | H3 Joint Conditioning's output, stored beside the render as `.cond` |
+| `source_audio` | LATENT (optional) | which audio is rendered, same semantics as the render node |
+
+Output: `path`, the written MP4.
+
+**How a window is sampled.** The schedule is H3 Context Windowing's own:
+windows on the 5-step cycle, anchored per clip so conditioning changes
+hands only over a held head. For each window the node decodes the frames
+it adds (5-step run-in + lookahead, the exact rule the render uses),
+upscales them once with RTX VSR, prepends the previous window's already
+refined overlap frames as **motion context**, and runs the tile engine
+under the owning clip's `.cond` guider. Only a short `crossfade_seconds`
+of that overlap is blended on the way out; the rest is delivered from the
+window that rendered it first, so each frame is delivered exactly once
+and no long double image can form.
+
+**The audio is the conditioning that keeps lips in sync.** H3 drives mouth
+motion from the **audio latent**, and the timeline's custom audio lives
+there: join Latents assembles the clips' stored audio latents into the
+joint AV latent, so a window's slice of that latent IS the soundtrack the
+clip was generated with. The node hands the tile engine the window's real
+audio slice, and the tile path keeps it **locked** (mask 0) — it is never
+re-sampled, it only conditions the picture, exactly like the joint
+refine's H3 Joint Audio Mask. Without it the engine would build each tile
+latent with its default empty audio template (silence), and the refine
+would re-render mouths that disagree with the prior — the desync and
+"old mouth showing through" people see at low denoise. For the same
+reason, if a window still drifts: lower the scheduler's denoise (0.2–0.25)
+so the prior's lip sync is preserved, and keep `crossfade_seconds` short.
+
+**What is saved.** The delivered pixels were never a latent, so the
+`.mctx` sidecar stores the **source** (base-resolution) joint latent with
+its own width/height — self-consistent for a later joint refine — and
+records the delivered resolution and upscale factor in `user_meta`
+(`"render": "usdu"`). The `.cond` is the joint conditioning, written when
+it is wired.
+
+**VRAM.** Peak usage is one tile of one window, never the timeline. The
+node logs the measured activation estimate (the pack's 122 KB/token
+formula) and the free VRAM before sampling, and warns with the numbers to
+change if a tile would spill into system RAM. On a 16 GB card start with
+`window_seconds` 2.5–3.75 and `tile_width`/`tile_height` 960×544.
+
+**The pixel upscaler.** Above 1× this node calls NVIDIA's RTX Video Super
+Resolution through the `nvidia-vfx` package (the same engine as Comfy-Org's
+RTX node, wrapped and vendored here — see
+[THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.md)). If the package is
+missing the run stops before any decode, prints the exact
+`pip install nvidia-vfx` command for the Python that runs ComfyUI to the
+terminal, and raises the same instruction. It needs an NVIDA RTX GPU;
+`upscale_by = 1` needs no VSR at all.
+
+**Known trade-off.** Windows are sampled independently, so a clip boundary
+can show a residual texture step — that is exactly what the joint refine
+exists to avoid. The overlap, motion context and crossfade turn it into a
+ramp instead of a cut; `overlap_seconds` is the knob for more blending.

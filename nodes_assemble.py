@@ -940,8 +940,10 @@ class H3Timeline:
 
     CATEGORY = "obvpm/h3"
     FUNCTION = "emit"
-    RETURN_TYPES = (wt.PINSPECS, "INT", "STRING", "BOOLEAN", "AUDIO", "BOOLEAN", "STRING")
-    RETURN_NAMES = ("pin_specs", "length", "sequence", "upscaling", "chunk_audio", "root_generation", "plan_status")
+    RETURN_TYPES = (wt.PINSPECS, "INT", "STRING", "BOOLEAN", "AUDIO", "BOOLEAN", "STRING",
+                    "BOOLEAN")
+    RETURN_NAMES = ("pin_specs", "length", "sequence", "upscaling", "chunk_audio",
+                    "root_generation", "plan_status", "usdu")
     OUTPUT_TOOLTIPS = (
         "Pin spec for the clip pinned in the timeline widget (extend/"
         "prepend), plus the custom audio track when set. Wire to H3MCtxApplyPins "
@@ -970,15 +972,27 @@ class H3Timeline:
         "chunk is planned at all (plan off, upscale mode, or the plan is "
         "complete), which is an ordinary root-like take. False when this "
         "run generates a BRIDGE -- the one-pass gap filler pinned by both "
-        "neighbours (the even chunks 2, 4, 6...). Wire straight into a "
+        "neighbours (the even chunks 2, 4, 6...) -- and also for the "
+        "CLOSING EXTEND that can end the plan (also an even chunk, with "
+        "only the left pin). Wire straight into a "
         "BOOLEAN gate or a text switch ahead of the prompt: root wording "
         "on true, bridge wording on false, no math needed.",
         "One line describing the chunk plan and which chunk is next, when "
         "the chunk_plan toggle is on: roots (independent first-pass "
         "generations) and one-pass bridges interleaved -- 1, 3, 2, 5, 4, "
         "7, 6... -- so every frame is sampled exactly once and quality "
-        "never degrades down a chain. Empty when the plan is off. Show it "
+        "never degrades down a chain. A plan whose soundtrack ends inside "
+        "the final bridge closes on that even chunk instead (a one-pin "
+        "closing extend), so the schedule can be shorter and even. Empty "
+        "when the plan is off. Show it "
         "with a ShowText-style node to see what each Queue will produce.",
+        "The toolbar's USDU toggle, on a wire: true when the Run should "
+        "refine the timeline with Ultimate SD Upscale (tile V2V, pixel "
+        "domain) instead of the joint latent refine. Comes true only while "
+        "the USDU mode is selected; the upscaling output is true in BOTH "
+        "upscale modes, so the generation branch is muted either way. Wire "
+        "it to H3 Refine Mode Gate (branch usdu / refine) to pick the "
+        "branch.",
     )
     DESCRIPTION = (
         "Timeline editor for composed clips: seam-aware blocks, "
@@ -1202,10 +1216,12 @@ class H3Timeline:
                     "default": False,
                     "tooltip": "Which half of the workflow this Run is for. "
                                "Off: generate the next take from the pin. "
-                               "On: refine the whole timeline as one piece "
-                               "and render the full sequence. Flipped from "
-                               "the strip's upscale toggle; comes out on "
-                               "the upscaling output for the Mute If gates.",
+                               "On: refine the whole timeline and render the "
+                               "full sequence -- true for BOTH upscale modes "
+                               "(joint refine and USDU); the usdu output says "
+                               "which one. Flipped from the strip's upscale / "
+                               "USDU toggles; comes out on the upscaling "
+                               "output for the Mute If gates.",
                 }),
                 "audio_track": ("STRING", {"default": "", "multiline": False,
                     "tooltip": "Custom audio row state, managed by the timeline."}),
@@ -1224,6 +1240,11 @@ class H3Timeline:
                                "root that completes its pair. Every "
                                "frame is then sampled exactly once, so "
                                "quality cannot drift down an extend chain. "
+                               "When the soundtrack ends inside the final "
+                               "bridge the plan does not generate the "
+                               "redundant final root over silence: it "
+                               "closes on that even chunk as a one-pin "
+                               "closing extend instead. "
                                "Add each take with '+ add to timeline'; the "
                                "plan reads the timeline and advances. Needs "
                                "an audio track; duration_seconds is the "
@@ -1234,16 +1255,55 @@ class H3Timeline:
                                "chunk. 39 (1.63 s) is the measured-seamless "
                                "default; 90 (3.75 s) gives the model more "
                                "context at the cost of a shorter new stride."}),
+                # APPENDED LAST (see the note above): widgets_values is
+                # positional, so new widgets may only go on the end. The
+                # USDU run mode: one of the three exclusive modes on the
+                # strip (chunk plan / upscale / USDU), every one of them
+                # flipped from the toolbar and hidden as a widget row.
+                "usdu": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "The strip's USDU mode: on, a Run refines the "
+                               "timeline with Ultimate SD Upscale (tiled "
+                               "image-domain V2V, pixel upscale via RTX VSR, "
+                               "per-window motion context) instead of the "
+                               "joint latent refine. It also turns the "
+                               "upscaling output on, so the generation branch "
+                               "is muted; the usdu output tells the refine "
+                               "gates which of the two refine branches to "
+                               "run. Only one of chunk plan / upscale / USDU "
+                               "can be on at a time.",
+                }),
+                # APPENDED LAST (see the note above): widgets_values is
+                # positional, so new widgets may only go on the end.
+                # Optional: nothing wires it (the strip is its only
+                # writer), and an older API prompt without it must still
+                # validate.
+                "chunk_pick": ("STRING", {
+                    "default": "", "multiline": False,
+                    "tooltip": "Written by the timeline strip's regenerate "
+                               "button: the planned chunk this Run "
+                               "regenerates IN PLACE, as "
+                               "'<raw_start>@<nonce>' -- the raw audio "
+                               "frame the chunk starts at, plus a nonce so "
+                               "a second press of the same chunk is not "
+                               "served from the cache. Empty (the normal "
+                               "state) means 'generate the plan's next "
+                               "chunk'. Ignored while chunk plan is off or "
+                               "a refine mode is on."}),
             },
         }
 
     @classmethod
     def IS_CHANGED(cls, pin_state="", audio_track="", sequence="",
-                   chunk_plan=False, **_):
+                   chunk_plan=False, upscaling=False, usdu=False,
+                   chunk_pick="", **_):
         # Re-run when the pin selection OR the pinned file(s) change
         # (same clip name, new content after a re-save).
         state = cls._parse_pin_state(pin_state)
         sig = pin_state
+        # The run mode is an output, not a side effect: a Run whose mode
+        # changed must not be served from the previous run's cache.
+        sig += "|mode|%d%d" % (bool(upscaling), bool(usdu))
         if audio_track:
             from .timeline_audio import parse_track, track_id
             track = parse_track(audio_track)
@@ -1253,6 +1313,10 @@ class H3Timeline:
             # The plan advances with the timeline: every take added moves
             # the NEXT chunk, so the sequence is part of the answer.
             sig += "|plan|" + (sequence or "")
+        # Regenerating the same chunk twice must not be served from the
+        # first run's cache: the strip's nonce makes every press a new
+        # value, and this line is what makes it matter.
+        sig += "|pick|" + str(chunk_pick)
         if state is None:
             return sig
         for key in ("source", "source2"):
@@ -1442,53 +1506,75 @@ class H3Timeline:
 
     def emit(self, sequence="", pin_state="", duration_seconds=8.0,
              upscaling=False, audio_track="", chunk_plan=False,
-             bridge_window="39", **_):
+             bridge_window="39", usdu=False, chunk_pick="", **_):
         # A graph saved while this was the run_mode combo hands over its
         # string; "upscale" is the only value that meant on
         if isinstance(upscaling, str):
             upscaling = upscaling.strip().lower() in ("upscale", "true", "1")
         upscaling = bool(upscaling)
+        usdu = bool(usdu)
+        # One output for the graph says "this Run is a refine" and one says
+        # WHICH refine. USDU wins a disagreement (a hand-edited graph with
+        # both widgets on means the newer mode), and the legacy upscaling
+        # output stays true in both modes so the generation gate and the
+        # chunk_audio behaviour did not have to learn a third state.
+        upscale_mode = upscaling or usdu
         from .timeline_audio import parse_track, prepare_chunk_audio
         track = parse_track(audio_track)
         state = self._parse_pin_state(pin_state)
         plan_info = None
-        if chunk_plan and not upscaling:
+        plan_slot = None
+        if chunk_plan and not upscale_mode:
             from . import chunkplan
             plan_info = chunkplan.plan(track, sequence, duration_seconds,
-                                       bridge_window)
+                                       bridge_window, pick=chunk_pick)
             # The plan owns the length: roots and bridges share the chunk
-            # length, both on the shared AV grid (a bridge masks).
-            nxt = plan_info["next"]
-            length = (nxt["frames"] if nxt is not None
+            # length, both on the shared AV grid (a bridge masks). A
+            # regeneration takes the PICKED chunk's length, so a shortened
+            # final root stays shortened.
+            plan_slot = plan_info["pick"] or plan_info["next"]
+            length = (plan_slot["frames"] if plan_slot is not None
                       else self._run_length(duration_seconds, False))
             phrase = plan_info["status"]
         else:
             length, phrase = self._emit_length(state, duration_seconds)
+            if chunk_pick:
+                # Never raise on a stale value: a workflow saved while a
+                # chunk was picked would otherwise fail every run once the
+                # plan is switched off (or a refine mode is on).
+                _LOG.info("obvpm.h3: chunk_pick %r ignored: %s; this run "
+                          "generates the usual take", chunk_pick,
+                          "a refine mode is on" if upscale_mode
+                          else "chunk plan is off")
 
         def result(specs, forced_start=None):
             audio = None
-            if track and not upscaling:
+            if track and not upscale_mode:
                 audio_spec = prepare_chunk_audio(specs, track, sequence,
                                                  length,
                                                  forced_start=forced_start)
                 specs = list(specs) + [audio_spec]
                 audio = audio_spec["audio"]
             # The role of the chunk this run generates: True = ROOT (an
-            # odd chunk, or no planned chunk at all -- plan off, upscale,
-            # or plan complete, which is an ordinary root-like take),
-            # False = BRIDGE (an even chunk, the one-pass gap filler).
+            # odd chunk -- planned, or regenerated in place -- or no
+            # planned chunk at all: plan off, upscale, or plan complete,
+            # which is an ordinary root-like take), False = BRIDGE (an
+            # even chunk, the one-pass gap filler, and the closing
+            # extend).
             root_generation = (plan_info is None
-                               or plan_info["next"] is None
-                               or plan_info["next"]["role"] == "root")
-            return (specs, length, sequence, upscaling, audio, root_generation,
-                    plan_info["status"] if plan_info is not None else "")
+                               or plan_slot is None
+                               or plan_slot["role"] == "root")
+            return (specs, length, sequence, upscale_mode, audio, root_generation,
+                    plan_info["status"] if plan_info is not None else "", usdu)
 
         _LOG.info("obvpm.h3: timeline run: %s; %s",
-                  "upscale and render" if upscaling else "generate", phrase)
+                  "USDU refine and render" if usdu
+                  else "upscale and render" if upscaling
+                  else "generate", phrase)
         if plan_info is not None:
             # The plan IS the pin: a manual pin_state is ignored while
             # chunk_plan is on (the widget keeps its value for later).
-            return self._emit_plan(plan_info, result)
+            return self._emit_plan(plan_info, result, slot=plan_info["pick"])
         if state is None:
             return result([])
         # The soft hold applies to the ARRIVING side only: the
@@ -1543,32 +1629,74 @@ class H3Timeline:
                   else ", from the cut at frame %d" % state["cut"])
         return result(specs)
 
-    def _emit_plan(self, plan_info, result):
-        """Emit the NEXT chunk of the plan (see chunkplan.py): a root, or
-        a one-pass bridge between the two roots that already exist.
+    def _emit_plan(self, plan_info, result, slot=None):
+        """Emit one chunk of the plan (see chunkplan.py): a root, a
+        one-pass bridge between the two roots that already exist, or the
+        closing extend that ends a plan whose soundtrack runs out inside
+        the final bridge.
+
+        ``slot`` names one planned chunk to REGENERATE in place (the
+        strip's regenerate button); None emits the next chunk in
+        generation order. Either way the recipe is the slot's own, so a
+        regenerated take drops into the position -- and the neighbours --
+        the first one had: nothing else in the plan moves, and
+        regenerating a chunk of a complete plan is legal.
 
         Roots carry no pin specs at all -- that is the whole point: an
         independent first-pass generation, placed on the audio grid by a
         forced slot in the chunk_audio descriptor. Bridges are the only
-        pinned runs, and each is exactly one pass, pinned by BOTH
+        two-pin runs, and each is exactly one pass, pinned by BOTH
         neighbours: a masked extend of the left root's tail (the
         measured-seamless departure) and a both-mode arrival into the
         right root's head (the measured-seamless arrival). The two pins'
         audio anchors agree by construction, because the slots were cut
         from the same stride.
+
+        The closing extend is the schedule's final even chunk when the
+        audio ends at or inside the head window the last bridge borrows:
+        there is no right root to arrive into (and generating one would
+        sample silence), so the run is the same masked extend as a
+        bridge's left half, alone. It is the only pinned run with one
+        pin.
         """
-        nxt = plan_info["next"]
+        nxt = plan_info["next"] if slot is None else slot
+        # Log lines say which of the two this is: a regeneration replaces
+        # an existing take, a next-chunk run opens a new slot.
+        tag = "chunk plan:" if slot is None else "chunk plan: regenerating"
         if nxt is None:
             _LOG.info("obvpm.h3: chunk plan complete (%d runs); this run "
                       "is a plain root appended past the plan",
                       plan_info["n_runs"])
             return result([])
         if nxt["role"] == "root":
-            _LOG.info("obvpm.h3: chunk plan: ROOT chunk %d, %d frames, "
-                      "audio slot at raw frame %d (no pin)",
+            _LOG.info("obvpm.h3: %s ROOT chunk %d, %d frames, "
+                      "audio slot at raw frame %d (no pin)", tag,
                       nxt["index"], nxt["frames"], nxt["raw_start"])
             return result([], forced_start=nxt["raw_start"])
         filled = plan_info["filled"]
+        if nxt["role"] == "end":
+            # A closing extend: the masked extend of the last root only.
+            # No right root exists -- the plan omits it because it would
+            # have generated silence past the end of the soundtrack.
+            left = filled.get(nxt["left"])
+            if not left:
+                raise ValueError(
+                    "chunk plan: the closing extend chunk %d needs its "
+                    "predecessor at raw frame %d on the timeline; generate "
+                    "and add the last root take first."
+                    % (nxt["index"], nxt["left"]))
+            window = str(plan_info["window"])
+            specs = self._specs_for(left, "extend", window, None,
+                                    BRIDGE_MODES["extend"])
+            _LOG.info("obvpm.h3: %s CLOSING EXTEND chunk %d after "
+                      "%s, %d frames (%d frames delivered after the %s "
+                      "frame window) -- one masked extend closes the plan "
+                      "on its final even chunk (no right root: the "
+                      "soundtrack ends inside the final bridge)",
+                      tag, nxt["index"], left, nxt["frames"],
+                      nxt.get("kept", nxt["frames"] - plan_info["window"]),
+                      window)
+            return result(specs)
         left, right = filled.get(nxt["left"]), filled.get(nxt["right"])
         if not left or not right:
             raise ValueError(
@@ -1584,10 +1712,11 @@ class H3Timeline:
                                  BRIDGE_MODES["prepend"],
                                  mask_shape=(10, 0.40, 0.0),
                                  guide_window=guide))
-        _LOG.info("obvpm.h3: chunk plan: BRIDGE chunk %d between %s and %s, "
+        _LOG.info("obvpm.h3: %s BRIDGE chunk %d between %s and %s, "
                   "%d frames, window %s (masked extend + both arrival, "
                   "guide row edge-only: %d frames)",
-                  nxt["index"], left, right, nxt["frames"], window, guide)
+                  tag, nxt["index"], left, right, nxt["frames"], window,
+                  guide)
         return result(specs)
 
 
