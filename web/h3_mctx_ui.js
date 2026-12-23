@@ -10,7 +10,7 @@ import {
     SIDECAR_SUFFIX as DROP_SIDECAR_SUFFIX,
     SUBFOLDER as DROP_SUBFOLDER, VIDEO_RE as DROP_VIDEO_RE,
     artiusRelativePath, baseName as dropBaseName, isArtiusVideo,
-    readArtiusAssets, serverFileSize, uploadToOutput,
+    readArtiusAssets, serverFileSize, uploadFile, uploadToOutput,
 } from "./h3_mctx_drop.js";
 
 // Video preview for the H3 MCtx loader nodes, mirroring core's own
@@ -3089,6 +3089,20 @@ app.registerExtension({
             };
             const addBtn = mkBtn("+ add",
                 "Add a clip to the end of the timeline (opens a menu)");
+            // Timeline arrangement management, worn right behind + add:
+            // clear empties the cut, save/load move it between sessions
+            // as a JSON file. All three act on the sequence text through
+            // setSequence, so each is one undo step like any other edit.
+            const clearBtn = mkBtn("clear",
+                "Remove every clip from the timeline. The soundtrack "
+                + "lane keeps its audio; Ctrl+Z brings the cut back.");
+            const saveTlBtn = mkBtn("save json",
+                "Save the timeline arrangement (clip order, cuts, "
+                + "gaps, loop and soundtrack) to a JSON file");
+            const loadTlBtn = mkBtn("load json",
+                "Restore a timeline arrangement from a saved JSON "
+                + "file. It replaces what is on this timeline now "
+                + "(Ctrl+Z undoes)");
             const editBtn = mkBtn("✎",
                 "Edit the sequence as text (one clip per line; '# ' "
                 + "comments; ' @ N' forces a clip to enter at frame N)");
@@ -3113,19 +3127,27 @@ app.registerExtension({
                 b.style.padding = "2px 7px";
                 b.style.font = "13px/18px sans-serif";
             }
-            const exportBtn = mkBtn("export",
-                "Write the current cut to the output folder under "
-                + "filename_prefix (byte-identical to the full preview; "
-                + "rebuilds first if the preview is stale)");
+            // export button removed -- use ▶ full to build a preview and
+            // save it from the result panel (byte-identical output).
+            // Its widget stays DECLARED and hidden: widgets_values is
+            // positional, and the server route still accepts the field.
+            {
+                const w = node.widgets?.find(
+                    (x) => x.name === "export_filename_prefix");
+                if (w) {
+                    w.hidden = true;
+                    (w.options ??= {}).hidden = true;
+                }
+            }
             const stateChip = document.createElement("span");
             Object.assign(stateChip.style, {
                 font: "12px sans-serif", color: "#9aa1ac",
                 whiteSpace: "nowrap",
             });
             // one header row: playback on the left, editing (+ add =
-            // clip menu, ✎ = raw text) and export grouped at the right.
-            // The <select> picker survives UNATTACHED as the live
-            // clip-list data store (add menu, seam popups, detection).
+            // clip menu, clear, save/load json, ✎ = raw text) grouped
+            // at the right. The <select> picker survives UNATTACHED as the
+            // live clip-list data store (add menu, seam popups, detection).
             // Cut snapping is a mode you flip while working the strip,
             // so it rides the toolbar rather than sitting among the
             // node's setup widgets (the widget itself stays declared and
@@ -3553,7 +3575,6 @@ app.registerExtension({
             // group push it into the middle of the row
             snapBtn.style.marginLeft = "auto";
             addBtn.style.marginLeft = "auto";
-            exportBtn.style.minWidth = "90px";
             // The button is no longer withheld with the rest of the
             // guided surface. What it opens now is the AUDIO dialog, and
             // the de-click applies to every join that is not blended --
@@ -5424,7 +5445,8 @@ app.registerExtension({
 
             header.append(quickBtn, fullBtn, stateChip, snapBtn, loopBtn,
                           seamBtn, zoomOutBtn, zoomInBtn,
-                          fitBtn, addBtn, editBtn, exportBtn,
+                          fitBtn, addBtn, clearBtn, saveTlBtn, loadTlBtn,
+                          editBtn,
                           chunkPlanBtn, runModeBtn, usduBtn);
             // "next run" config bar: reserved space right below the
             // strip, ALWAYS visible -- states what the pin_specs output
@@ -5834,7 +5856,7 @@ app.registerExtension({
                 // keeps mkBtn's hardcoded dark and reads as a foreign
                 // control on a light theme.
                 for (const el of [picker, addBtn, editBtn, quickBtn,
-                                  fullBtn, exportBtn, seamBtn,
+                                  fullBtn, seamBtn,
                                   zoomOutBtn, zoomInBtn, fitBtn]) {
                     el.style.background = PAL.rest;
                     el.style.borderColor = PAL.edge;
@@ -6417,6 +6439,7 @@ app.registerExtension({
                              || "obvpm_h3_preview"),
                 progress);
             const audioLane = mountAudioTrack({ node, api, strip,
+                uploadFile,   // timeout-free XHR upload with progress
                 geometry: () => ({ scale: scaleNow(), entries: lastEntries,
                     starts: cumStarts, landing: shownLanding() }),
                 changed: () => refresh(),
@@ -6689,6 +6712,86 @@ app.registerExtension({
             addBtn.addEventListener("click", (ev) => {
                 ev.stopPropagation();
                 openAddMenu();
+            });
+
+            // ---- clear / save json / load json ------------------------
+            // The sequence text IS the timeline (order, forced entries,
+            // "~" gaps, the loop line, comments), so a saved arrangement
+            // is that text plus the soundtrack widget -- reload the two
+            // through the same writers an edit uses and the whole cut
+            // comes back byte-identical. Undo rides tlNoteEdit inside
+            // setSequence, so a wrong load is one Ctrl+Z away.
+            clearBtn.addEventListener("click", () => {
+                const clips = tlParseSequence(seqWidget.value)
+                    .filter((e) => e.clip != null).length;
+                if (!clips && !String(seqWidget.value || "").trim()) return;
+                if (!confirm(`Remove all ${clips} clip${clips === 1 ? "" : "s"} `
+                    + "from the timeline? The soundtrack lane keeps its "
+                    + "audio. Ctrl+Z brings the cut back.")) return;
+                setSequence("");
+            });
+            saveTlBtn.addEventListener("click", () => {
+                const payload = {
+                    obvpm_h3_timeline: 1,
+                    saved: new Date().toISOString(),
+                    node_title: node.title || "",
+                    sequence: String(seqWidget.value || ""),
+                    audio_track: String(widgetValue("audio_track", "") || ""),
+                };
+                const stamp = new Date().toISOString().slice(0, 16)
+                    .replace("T", "-").replaceAll(":", "-");
+                const name = String(node.title || `node-${node.id}`)
+                    .replace(/[^\w.-]+/g, "_").slice(0, 40) || "timeline";
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(new Blob(
+                    [JSON.stringify(payload, null, 2)],
+                    { type: "application/json" }));
+                a.download = `h3-timeline-${name}-${stamp}.json`;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+            });
+            const tlFile = document.createElement("input");
+            tlFile.type = "file";
+            tlFile.accept = "application/json,.json";
+            tlFile.hidden = true;
+            header.append(tlFile);
+            tlFile.addEventListener("change", async () => {
+                const file = tlFile.files?.[0];
+                tlFile.value = "";      // re-picking the same file works
+                if (!file) return;
+                try {
+                    const data = JSON.parse(await file.text());
+                    if (!data || typeof data.sequence !== "string") {
+                        throw new Error("no timeline 'sequence' in this file");
+                    }
+                    setSequence(data.sequence);
+                    const aw = node.widgets?.find(
+                        (w) => w.name === "audio_track");
+                    if (aw && typeof data.audio_track === "string") {
+                        aw.value = data.audio_track;
+                        const awEl = aw.element ?? aw.inputEl;
+                        if (awEl) awEl.value = data.audio_track;
+                        aw.callback?.(data.audio_track);
+                        node.setDirtyCanvas?.(true, true);
+                        audioLane.paint();  // reloads the soundtrack lane
+                    }
+                } catch (err) {
+                    try {
+                        app.extensionManager?.toast?.add?.({
+                            severity: "error", summary: "H3 Timeline",
+                            detail: "Timeline load failed: "
+                                + (err?.message ?? err),
+                            life: 7000,
+                        });
+                    } catch {
+                        alert("Timeline load failed: "
+                            + (err?.message ?? err));
+                    }
+                }
+            });
+            loadTlBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                tlFile.click();
             });
 
             // ---- external drops into the strip ------------------------
@@ -7328,54 +7431,11 @@ app.registerExtension({
                 setChip("full built ✓", "#4d9960");
                 updateModeButtons(); // full supersedes quick
             }
-            let exportSeq = 0;
-            async function doExport() {
-                const seq = ++exportSeq;
-                exportBtn.disabled = true;
-                exportBtn.textContent = "⏳ export";
-                progress.arm("preparing…");
-                try {
-                    const resp = await api.fetchApi("/obvpm/h3/export", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            sequence: seqWidget.value, crf: crfValue(),
-                            base_folder: folderValue(),
-                            preview_filename:
-                                widgetValue("preview_filename", ""),
-                            export_filename_prefix: widgetValue(
-                                "export_filename_prefix", "full"),
-                            ...fixOpts(),
-                        }),
-                    });
-                    if (!resp.ok) throw new Error(await resp.text());
-                    const d = await resp.json();
-                    tldbg("exported:", d.path);
-                    exportBtn.textContent = "✓ exported";
-                    exportBtn.title = "Last export: " + d.path;
-                    app.extensionManager?.toast?.add?.({
-                        severity: "success", summary: "Cut exported",
-                        detail: d.path, life: 4000,
-                    });
-                    // the export ensured a current build server-side;
-                    // adopt it so "▶ full" is instant now
-                    void probeFull();
-                } catch (err) {
-                    tldbg("export failed:", err);
-                    exportBtn.textContent = "✗ export";
-                    app.extensionManager?.toast?.add?.({
-                        severity: "error", summary: "Export failed",
-                        detail: String(err?.message ?? err), life: 6000,
-                    });
-                } finally {
-                    progress.hide();
-                }
-                exportBtn.disabled = false;
-                setTimeout(() => {
-                    if (seq === exportSeq) exportBtn.textContent = "⇪ export";
-                }, 2500);
-            }
-            exportBtn.addEventListener("click", () => void doExport());
+            // The export button was removed from the header: "▶ full"
+            // builds the same cut as a preview and the result panel saves
+            // it, so a separate server-side export was a second copy of
+            // the same affordance. The server route /obvpm/h3/export and
+            // the export_filename_prefix widget stay for other callers.
             let probeSeq = 0;
             async function probeFull() {
                 const seq = ++probeSeq;

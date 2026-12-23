@@ -52,19 +52,60 @@ function toast(severity, summary, detail) {
     } catch { /* toast API absent on old frontends */ }
 }
 
-export async function uploadToOutput(file, overwrite, asName) {
-    const body = new FormData();
-    body.append("image", file, asName ?? file.name);
-    body.append("type", "output");
-    body.append("subfolder", SUBFOLDER);
-    body.append("overwrite", overwrite ? "true" : "false");
-    const resp = await api.fetchApi("/upload/image", { method: "POST", body });
-    if (resp.status !== 200) {
-        throw new Error(`upload of ${file.name} failed: ${resp.status} ${resp.statusText}`);
-    }
-    // On name collision (without overwrite) the server RENAMES the file
-    // ("name (1).mp4") and returns the final name -- always use it.
-    return resp.json();
+// Core's own fetchApi aborts EVERY request 60s after it starts ("Fetch
+// timeout", FETCH_TIMEOUT in the frontend's api service). That is fine
+// for the small JSON calls it was written for, but a long soundtrack
+// or a dropped take is a multi-minute multipart POST whenever the disk
+// or the encode queue is busy -- and the browser cancels a perfectly
+// healthy upload at the deadline, no matter how much has already gone
+// up. XMLHttpRequest with timeout=0 is the browser's own upload path:
+// no client-side deadline, byte-level progress events for the status
+// line, and the server's response still alone decides success.
+export function uploadFile(file, {
+    type = "input", subfolder = "", overwrite = false, asName = null,
+    onProgress = null,
+} = {}) {
+    return new Promise((resolve, reject) => {
+        const body = new FormData();
+        body.append("image", file, asName ?? file.name);
+        body.append("type", type);
+        body.append("subfolder", subfolder);
+        body.append("overwrite", overwrite ? "true" : "false");
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", api.apiURL("/upload/image"));
+        xhr.timeout = 0;
+        if (xhr.upload && onProgress) {
+            xhr.upload.onprogress = (e) => {
+                if (e.lengthComputable) onProgress(e.loaded, e.total);
+            };
+        }
+        xhr.onload = () => {
+            let data = null;
+            try { data = JSON.parse(xhr.responseText); } catch { /* text */ }
+            if (xhr.status >= 200 && xhr.status < 300) {
+                // On name collision (without overwrite) the server
+                // RENAMES the file ("name (1).mp4") and returns the
+                // final name -- always use it.
+                resolve(data);
+            } else {
+                reject(new Error((data && (data.error || data.detail))
+                    || `upload of ${file.name} failed: `
+                       + `${xhr.status} ${xhr.statusText}`.trim()));
+            }
+        };
+        xhr.onerror = () => reject(new Error(
+            `upload of ${file.name} failed: network error`));
+        xhr.ontimeout = () => reject(new Error(
+            `upload of ${file.name} timed out`));   // unreachable at 0
+        xhr.onabort = () => reject(new Error(
+            `upload of ${file.name} cancelled`));
+        xhr.send(body);
+    });
+}
+
+export async function uploadToOutput(file, overwrite, asName, onProgress) {
+    return uploadFile(file, { type: "output", subfolder: SUBFOLDER,
+        overwrite, asName, onProgress });
 }
 
 export function baseName(name) {

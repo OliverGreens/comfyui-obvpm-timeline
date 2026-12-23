@@ -1,6 +1,9 @@
 // A soundtrack lane shares the video strip's frame scale and scroll offset.
 // Only its JSON widget is serialized; peaks are disposable preview data.
-export function mountAudioTrack({ node, api, strip, geometry, changed }) {
+// The host hands in the shared timeout-free uploader (h3_mctx_drop.uploadFile);
+// a host that passes none keeps the frontend's own fetchApi upload.
+export function mountAudioTrack({ node, api, strip, geometry, changed,
+    uploadFile = null }) {
     const widget = node.widgets?.find(w => w.name === "audio_track");
     const el = document.createElement("div");
     if (!widget) return { el, paint() {}, dispose() {} };
@@ -140,13 +143,35 @@ export function mountAudioTrack({ node, api, strip, geometry, changed }) {
     async function upload(file) {
         if (!file) return;
         status.textContent = "Uploading audio…";
+        const mb = (n) => (n / 1048576).toFixed(1) + " MB";
         try {
-            const form = new FormData();
-            form.append("image", file); form.append("type", "input");
-            form.append("subfolder", "timeline_audio");
-            const response = await api.fetchApi("/upload/image", { method: "POST", body: form });
-            if (!response.ok) throw new Error(await response.text());
-            const data = await response.json();
+            let data;
+            if (uploadFile) {
+                // The shared uploader is timeout-free on purpose (see
+                // h3_mctx_drop): a 10-minute WAV outruns the frontend's
+                // 60s fetch deadline on a busy machine, and the progress
+                // keeps the status line honest about how far the bytes
+                // actually got.
+                data = await uploadFile(file, {
+                    type: "input", subfolder: "timeline_audio",
+                    onProgress: (loaded, total) => {
+                        status.textContent = "Uploading audio… "
+                            + Math.floor(loaded / total * 100) + "% ("
+                            + mb(loaded) + " / " + mb(total) + ")";
+                    },
+                });
+            } else {
+                // A host that hands in no uploader (standalone QA
+                // harness): the frontend's fetchApi, on its own clock.
+                const form = new FormData();
+                form.append("image", file); form.append("type", "input");
+                form.append("subfolder", "timeline_audio");
+                const response = await api.fetchApi("/upload/image",
+                    { method: "POST", body: form });
+                if (!response.ok) throw new Error(await response.text());
+                data = await response.json();
+            }
+            if (!data?.name) throw new Error("the server returned no file name");
             write({ file: [data.subfolder, data.name].filter(Boolean).join("/"),
                 start_frame: 0, source_start: 0, duration: 0, denoise: .5 });
         } catch (err) { status.textContent = "Audio upload failed: " + err.message; }
